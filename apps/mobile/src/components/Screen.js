@@ -18,6 +18,7 @@ export default function Screen({
   edges = ['top', 'bottom'],
   refreshControl,
   keyboardAvoiding = false,
+  fullBleed = false,
   header,
   ...rest
 }) {
@@ -51,7 +52,7 @@ export default function Screen({
       edges={edges}
       style={[styles.safe, { backgroundColor: colors.black }, style]}
     >
-      <View style={styles.frame}>
+      <View style={[styles.frame, fullBleed && styles.frameFullBleed]}>
       {keyboardAvoiding ? (
         <KeyboardAvoidingView
           behavior={Platform.OS === 'ios' ? 'padding' : undefined}
@@ -80,6 +81,9 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 960,
     alignSelf: 'center',
+  },
+  frameFullBleed: {
+    maxWidth: undefined,
   },
   scrollContent: {
     flexGrow: 1,

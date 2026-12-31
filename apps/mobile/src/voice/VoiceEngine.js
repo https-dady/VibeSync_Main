@@ -1,3 +1,4 @@
+import { Platform } from 'react-native';
 import {
   MediaStream,
   mediaDevices,
@@ -8,6 +9,26 @@ import {
 import { AudioSession } from '@livekit/react-native';
 import { LiveKitVoiceEngine } from './LiveKitVoiceEngine';
 import { rtcApi } from '../api/endpoints';
+import { logDiag } from '../utils/diagnostics';
+
+async function configureCoexistentAudioSession() {
+  try {
+    if (Platform?.OS === 'android' && typeof AudioSession?.configureAudio === 'function') {
+      // Prevent WebRTC/LiveKit AudioSwitch from claiming exclusive AUDIOFOCUS_GAIN
+      // and pausing synced ExoPlayer video playback mid-room.
+      await AudioSession.configureAudio({
+        android: {
+          audioTypeOptions: {
+            manageAudioFocus: false,
+          },
+        },
+      });
+    }
+  } catch {
+    // Non-fatal in mock/older environments.
+  }
+  await AudioSession.startAudioSession();
+}
 
 const PEER_STATE_LABELS = {
   new: 'connecting',
@@ -103,7 +124,10 @@ export class VoiceEngine {
       // Public STUN is a fallback only. TURN is strongly recommended for
       // symmetric NAT and is configured through the server environment.
     }
-    if (this.active) await AudioSession.startAudioSession();
+    if (this.active) {
+      logDiag('voice', 'startAudioSession', { mode: 'mesh', peers: this.members.length });
+      await configureCoexistentAudioSession();
+    }
     this._emitState();
     })().finally(() => { this.startPromise = null; });
     return this.startPromise;
@@ -132,7 +156,7 @@ export class VoiceEngine {
       });
       if (!this.active || generation !== this.micGeneration) { stream.getTracks().forEach((track) => track.stop()); stream.release?.(); return; }
       this.localStream = stream;
-      await AudioSession.startAudioSession();
+      await configureCoexistentAudioSession();
       this.canPublish = true;
       this.onLocalStream?.(this.localStream);
       // Recreate peer connections so both sides renegotiate cleanly after a

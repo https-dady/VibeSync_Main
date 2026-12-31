@@ -110,13 +110,26 @@ export default function JoinRoomScreen({ navigation, route }) {
     async (roomCode) => {
       if (finishingRef.current) return;
       finishingRef.current = true;
+      let navigated = false;
       try {
-        const result = await enterRoom(roomCode);
-        if (mounted.current && result.membership?.status === 'active') navigation.replace('Room', { roomCode });
+        const result = await enterRoom(roomCode, {
+          onReady: () => {
+            if (mounted.current && !navigated) {
+              navigated = true;
+              navigation.replace('Room', { roomCode });
+            }
+          },
+        });
+        if (mounted.current && !navigated && result.membership?.status === 'active') {
+          navigated = true;
+          navigation.replace('Room', { roomCode });
+        }
       } catch (caught) {
-        const normalized = caught.friendlyMessage || apiError(caught).message;
-        setError(normalized);
-        showToast(normalized, 'error');
+        if (!navigated) {
+          const normalized = caught.friendlyMessage || apiError(caught).message;
+          setError(normalized);
+          showToast(normalized, 'error');
+        }
       } finally {
         finishingRef.current = false;
       }
@@ -139,12 +152,23 @@ export default function JoinRoomScreen({ navigation, route }) {
       return;
     }
     setJoining(true);
+    let navigated = false;
     try {
-      const result = await enterRoom(normalized, { password, message });
+      const result = await enterRoom(normalized, {
+        password,
+        message,
+        onReady: () => {
+          if (mounted.current && !navigated) {
+            navigated = true;
+            navigation.replace('Room', { roomCode: normalized });
+          }
+        },
+      });
       if (result?.state === 'pending' || result?.membership?.status === 'pending') {
         setPending(result);
         showToast('Join request sent. Waiting for the host.', 'success');
-      } else {
+      } else if (!navigated) {
+        navigated = true;
         navigation.replace('Room', { roomCode: normalized });
       }
     } catch (caught) {
@@ -152,7 +176,7 @@ export default function JoinRoomScreen({ navigation, route }) {
       if (normalizedError.code === 'ROOM_PASSWORD_REQUIRED') {
         setNeedPassword(true);
         setError('This room requires a password.');
-      } else {
+      } else if (!navigated) {
         const text = caught.friendlyMessage || normalizedError.message;
         setError(text);
         showToast(text, 'error');

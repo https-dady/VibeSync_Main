@@ -14,7 +14,7 @@ function statusLabel(playback) {
   return 'Open room';
 }
 
-export default function RoomCard({ room, onPress, style }) {
+function RoomCard({ room, onPress, style }) {
   const hostName = room.host?.name || 'Host';
   const playing = room.playback?.status === 'playing';
   return (
@@ -80,6 +80,8 @@ export default function RoomCard({ room, onPress, style }) {
     </Pressable>
   );
 }
+
+export default React.memo(RoomCard);
 
 const styles = StyleSheet.create({
   base: {

@@ -6,7 +6,7 @@ const config = require('../config/env');
 const logger = require('../config/logger');
 const { getRedisClients } = require('../config/redis');
 const User = require('../models/User');
-const { verifyAccessToken, assertAccessSession } = require('../services/token.service');
+const { verifyAccessToken, assertAccessSession, assertSocketSession } = require('../services/token.service');
 const { registerHandlers, registerBridge } = require('./handlers');
 const { consumeConnection } = require('./rateLimit');
 const presence = require('../services/presence.service');
@@ -83,12 +83,11 @@ function createRealtime(httpServer) {
     });
 
     registerHandlers(io, socket);
-    // Socket authentication is re-evaluated for every mutation/read event:
-    // logout, password changes and refresh reuse revoke existing connections.
+    // Socket authentication is re-evaluated with bounded 2s cache + immediate revocation invalidation:
+    // logout, password changes and refresh reuse revoke existing connections on the next packet.
     socket.use(async (packet, next) => {
       try {
-        const currentUser = await User.findById(user._id);
-        await assertAccessSession(socket.tokenPayload, currentUser);
+        await assertSocketSession(socket.tokenPayload);
         next();
       } catch (error) {
         const ack = packet[packet.length - 1];

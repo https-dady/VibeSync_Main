@@ -57,8 +57,8 @@ export default function NotificationsScreen({ navigation }) {
 
   useFocusEffect(
     useCallback(() => {
-      load();
-    }, [load]),
+      load({ silent: items.length > 0 });
+    }, [items.length, load]),
   );
 
   useEffect(() => {

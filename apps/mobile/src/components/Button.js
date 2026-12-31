@@ -30,7 +30,7 @@ export default function Button({
     Animated.spring(scale, {
       toValue,
       useNativeDriver: true,
-      speed: 30,
+      speed: 48,
       bounciness: 0,
     }).start();
   };

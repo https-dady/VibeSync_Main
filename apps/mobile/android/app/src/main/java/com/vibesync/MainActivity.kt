@@ -6,6 +6,7 @@ import com.facebook.react.ReactActivityDelegate
 import com.facebook.react.defaults.DefaultNewArchitectureEntryPoint.fabricEnabled
 import com.facebook.react.defaults.DefaultReactActivityDelegate
 import com.swmansion.rnscreens.fragment.restoration.RNScreensFragmentFactory
+import com.vibesync.media.VibeSyncMediaModule
 import com.vibesync.nearby.VibeSyncNearbyModule
 
 class MainActivity : ReactActivity() {
@@ -27,5 +28,6 @@ class MainActivity : ReactActivity() {
   ) {
     super.onRequestPermissionsResult(requestCode, permissions, grantResults)
     VibeSyncNearbyModule.handlePermissionResult(requestCode, permissions, grantResults)
+    VibeSyncMediaModule.handlePermissionResult(requestCode, permissions, grantResults)
   }
 }

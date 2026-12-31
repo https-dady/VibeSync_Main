@@ -1,4 +1,5 @@
 jest.mock('@livekit/react-native', () => ({ AudioSession: {
+  configureAudio: jest.fn().mockResolvedValue(),
   startAudioSession: jest.fn().mockResolvedValue(), stopAudioSession: jest.fn().mockResolvedValue(),
   getAudioOutputs: jest.fn().mockResolvedValue(['speaker', 'bluetooth']), selectAudioOutput: jest.fn().mockResolvedValue(),
 } }));
@@ -163,5 +164,20 @@ describe('mesh lifecycle regressions', () => {
     for (let index = 0; index < 100; index += 1) await engine.receiveSignal({ fromUserId: 'a-guest', data: { type: 'ice-candidate', candidate: { candidate: String(index) } } });
     expect(engine.pendingCandidates.get('a-guest')).toHaveLength(64);
     await engine.stop();
+  });
+  test('configures non-competing AudioFocus on Android so media ExoPlayer is not interrupted', async () => {
+    const { Platform } = require('react-native');
+    const prev = Platform.OS;
+    Platform.OS = 'android';
+    try {
+      const engine = new VoiceEngine(options());
+      await engine.start(members());
+      expect(AudioSession.configureAudio).toHaveBeenCalledWith({
+        android: { audioTypeOptions: { manageAudioFocus: false } },
+      });
+      await engine.stop();
+    } finally {
+      Platform.OS = prev;
+    }
   });
 });

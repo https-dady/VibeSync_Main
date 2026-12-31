@@ -145,8 +145,13 @@ async function applyHostCommand(room, userId, command) {
       const selected = await loadMedia(room, command.mediaId);
       media = selected;
       playback.media = selected._id;
-      playback.status = 'paused';
-      playback.positionMs = 0;
+      const canAutoplay =
+        Boolean(command.autoplay) && selected.playbackCapabilities?.synchronizedPlayback !== false;
+      playback.status = canAutoplay ? 'playing' : 'paused';
+      playback.positionMs =
+        command.positionMs !== undefined
+          ? normalizePosition(command.positionMs, selected.durationMs)
+          : 0;
       playback.rate = 1;
       break;
     }

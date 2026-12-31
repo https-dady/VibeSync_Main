@@ -18,7 +18,10 @@ let app;
 let baseUrl;
 
 async function startTestServer() {
-  mongod = await MongoMemoryReplSet.create({ replSet: { count: 1, dbName: 'vibesync-test', storageEngine: 'wiredTiger' } });
+  mongod = await MongoMemoryReplSet.create({
+    replSet: { count: 1, dbName: 'vibesync-test', storageEngine: 'wiredTiger' },
+    instanceOpts: [{ launchTimeout: 30000 }],
+  });
   await mongoose.connect(mongod.getUri(), { serverSelectionTimeoutMS: 20000 });
   await Promise.all(Object.values(mongoose.models).map((model) => model.init()));
   ensureUploadDir();

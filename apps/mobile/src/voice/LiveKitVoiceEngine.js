@@ -1,6 +1,25 @@
+import { Platform } from 'react-native';
 import { AudioSession } from '@livekit/react-native';
 import { ConnectionState, Room, RoomEvent, Track } from 'livekit-client';
 import { rtcApi } from '../api/endpoints';
+import { logDiag } from '../utils/diagnostics';
+
+async function configureCoexistentAudioSession() {
+  try {
+    if (Platform?.OS === 'android' && typeof AudioSession?.configureAudio === 'function') {
+      await AudioSession.configureAudio({
+        android: {
+          audioTypeOptions: {
+            manageAudioFocus: false,
+          },
+        },
+      });
+    }
+  } catch {
+    // Non-fatal if AudioSession configuration is unavailable.
+  }
+  await AudioSession.startAudioSession();
+}
 
 /** Native audio playout is attached by the LiveKit React Native SDK. */
 export class LiveKitVoiceEngine {
@@ -64,7 +83,8 @@ export class LiveKitVoiceEngine {
       this._scheduleRecovery();
     });
     try {
-      await AudioSession.startAudioSession();
+      logDiag('voice', 'startAudioSession', { mode: 'livekit' });
+      await configureCoexistentAudioSession();
       await room.connect(credentials.url, credentials.token, { autoSubscribe: true });
       if (!this.active || generation !== this.generation) {
         await room.disconnect();

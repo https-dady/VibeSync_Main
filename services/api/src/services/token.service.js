@@ -12,6 +12,20 @@ const { atomic } = require('../utils/transaction');
 
 const ISSUER = 'vibesync-api';
 const AUDIENCE = 'vibesync-mobile';
+const SOCKET_SESSION_CACHE_TTL_MS = 2000;
+const SOCKET_SESSION_CACHE_MAX = 5000;
+const socketSessionCache = new Map();
+
+function socketCacheKey(userId, familyId, ver) {
+  return `${String(userId)}:${String(familyId || '')}:${Number(ver) || 0}`;
+}
+
+function invalidateSessionCache(userId, familyId = null) {
+  const prefix = `${String(userId)}:${familyId ? String(familyId) : ''}`;
+  for (const key of socketSessionCache.keys()) {
+    if (key.startsWith(prefix)) socketSessionCache.delete(key);
+  }
+}
 
 function signAccessToken(user, familyId) {
   return jwt.sign(
@@ -39,6 +53,24 @@ async function assertAccessSession(payload, user) {
   if (!payload.sid || !(await RefreshSession.exists({
     user: user._id, familyId: payload.sid, revokedAt: null, expiresAt: trusted({ $gt: new Date() }),
   }))) throw ApiError.unauthorized('Your session has expired or been revoked', 'SESSION_REVOKED');
+}
+
+async function assertSocketSession(payload) {
+  if (payload?.exp && payload.exp * 1000 <= Date.now()) {
+    throw ApiError.unauthorized('Access token expired; sign in again', 'TOKEN_INVALID');
+  }
+  const key = socketCacheKey(payload?.sub, payload?.sid, payload?.ver);
+  const cachedUntil = socketSessionCache.get(key);
+  const now = Date.now();
+  if (cachedUntil && cachedUntil > now) return;
+
+  const currentUser = await User.findById(payload.sub);
+  await assertAccessSession(payload, currentUser);
+
+  if (socketSessionCache.size >= SOCKET_SESSION_CACHE_MAX) {
+    socketSessionCache.clear();
+  }
+  socketSessionCache.set(key, now + SOCKET_SESSION_CACHE_TTL_MS);
 }
 
 function verifyAccessToken(token) {
@@ -145,7 +177,10 @@ async function rotateRefreshToken(rawToken, metadata = {}) {
   } catch (error) {
     if (error.code === 'REFRESH_REUSE') {
       const session = await RefreshSession.findOne({ tokenHash: sha256(rawToken) });
-      if (session) await RefreshSession.updateMany({ familyId: session.familyId, revokedAt: null }, { $set: { revokedAt: new Date() } });
+      if (session) {
+        await RefreshSession.updateMany({ familyId: session.familyId, revokedAt: null }, { $set: { revokedAt: new Date() } });
+        invalidateSessionCache(session.user, session.familyId);
+      }
     }
     throw error;
   }
@@ -155,7 +190,10 @@ async function revokeRefreshToken(rawToken) {
   if (!rawToken) return;
   const tokenHash = sha256(rawToken);
   const session = await RefreshSession.findOne({ tokenHash });
-  if (session) await RefreshSession.updateMany({ familyId: session.familyId, revokedAt: null }, { $set: { revokedAt: new Date() } });
+  if (session) {
+    await RefreshSession.updateMany({ familyId: session.familyId, revokedAt: null }, { $set: { revokedAt: new Date() } });
+    invalidateSessionCache(session.user, session.familyId);
+  }
 }
 
 async function revokeAllSessions(userId) {
@@ -164,6 +202,7 @@ async function revokeAllSessions(userId) {
     { user: userId, revokedAt: null },
     { $set: { revokedAt: new Date() } },
   );
+  invalidateSessionCache(userId);
 }
 
 async function pruneSessions(userId, keepHash) {
@@ -175,6 +214,8 @@ module.exports = {
   signAccessToken,
   verifyAccessToken,
   assertAccessSession,
+  assertSocketSession,
+  invalidateSessionCache,
   issueTokenPair,
   rotateRefreshToken,
   revokeRefreshToken: atomic(revokeRefreshToken),

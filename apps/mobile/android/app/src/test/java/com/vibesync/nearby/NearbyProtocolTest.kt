@@ -24,4 +24,10 @@ class NearbyProtocolTest {
       .forEach { assertNull(it, NearbyProtocol.parseRange(it, 100)) }
     assertNull(NearbyProtocol.parseRange("bytes=0-", 0))
   }
+  @Test fun constantTimeComparisonMatchesEqualAndRejectsMismatches() {
+    org.junit.Assert.assertTrue(NearbyProtocol.constantTimeEquals("AB12", "AB12"))
+    org.junit.Assert.assertFalse(NearbyProtocol.constantTimeEquals("AB12", "AB13"))
+    org.junit.Assert.assertFalse(NearbyProtocol.constantTimeEquals("AB12", "AB123"))
+    org.junit.Assert.assertFalse(NearbyProtocol.constantTimeEquals(null, "AB12"))
+  }
 }

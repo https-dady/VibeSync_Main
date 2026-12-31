@@ -64,9 +64,9 @@ export default function HomeScreen({ navigation }) {
 
   useFocusEffect(
     useCallback(() => {
-      load();
+      load({ silent: rooms.length > 0 });
       getRecentRooms().then(setRecent).catch(() => {});
-    }, [load]),
+    }, [load, rooms.length]),
   );
 
   useEffect(() => {
@@ -165,7 +165,7 @@ export default function HomeScreen({ navigation }) {
 
       <ResponsiveRow style={styles.actions}>
         <Pressable
-          style={[styles.action, styles.actionPrimary]}
+          style={({ pressed }) => [styles.action, styles.actionPrimary, pressed && { opacity: 0.82 }]}
           onPress={() => navigation.navigate('CreateRoom')}
           accessibilityRole="button"
         >
@@ -180,7 +180,7 @@ export default function HomeScreen({ navigation }) {
           </AppText>
         </Pressable>
         <Pressable
-          style={styles.action}
+          style={({ pressed }) => [styles.action, pressed && { opacity: 0.82 }]}
           onPress={() => navigation.navigate('JoinRoom')}
           accessibilityRole="button"
         >

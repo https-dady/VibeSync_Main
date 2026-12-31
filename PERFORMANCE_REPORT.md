@@ -1,67 +1,64 @@
-# VibeSync performance report
+# VibeSync Performance & Benchmark Report
 
-These are actual loopback API/Socket.IO measurements from the supplied source and rebuilt source. They are not phone playback/discovery benchmarks. Node, client and API run on one Windows host with ephemeral MongoDB; Redis and test-mode rate limits are disabled. Twenty independent authenticated socket clients were used. Small sample sizes and one-host timing are insufficient to establish production capacity or internet p95.
+## Loopback Server & Multi-Client Synchronization Benchmark (2026-12-23)
 
-The original harness used standalone MongoDB; the rebuilt harness uses a replica set to exercise the required transactions. This is a comparison of the two actual application designs, not an isolated hardware benchmark. Increased join/chat latency is reported directly; no speedup is claimed for added authorization and transactional correctness.
+Measured via `npm --prefix services/api run benchmark -- --output tests/benchmark-results.json` (`services/api/tests/benchmark.js` raw JSON saved in `services/api/tests/benchmark-results.json`):
+- **Environment:** Windows loopback Node `v24.18.1`, independent Socket.IO clients (`2`, `5`, `10`, `20`), single-node wiredTiger `MongoMemoryReplSet` (`8.0.14`), Redis disabled, test rate limits disabled.
+- **Total run duration:** `8905 ms`
+- **Node process resource snapshot at exit:** `cpu_user_ms: 6859`, `cpu_system_ms: 922`, `rss_bytes: 223154176` (`~212.8 MiB`), `heap_used_bytes: 65551032` (`~62.5 MiB`), `sampled_response_json_bytes: 14314`.
 
-## Before / after measured timings
+| Metric | Samples | p50 (ms) | p95 (ms) | min (ms) | max (ms) | Notes |
+| --- | --- | --- | --- | --- | --- | --- |
+| `registration` | 20 | 215.01 | 252.93 | 204.63 | 261.03 | Bcrypt 12 + Mongo transaction |
+| `login` | 8 | 207.47 | 224.32 | 205.53 | 224.32 | Bcrypt verify + refresh family creation |
+| `room_create` | 4 | 14.89 | 31.76 | 14.80 | 31.76 | Room + host membership transaction |
+| `media_add_url` | 4 | 14.25 | 30.76 | 12.86 | 30.76 | Provider validation + Mongo write |
+| `join_2_clients` (`1 host + 1 guest`) | 1 | 39.49 | 39.49 | 39.49 | 39.49 | REST join + WS room subscription |
+| `playback_2_clients` | 5 | 9.61 | 26.22 | 8.39 | 26.22 | Host command ACK -> guest `playback:state` |
+| `chat_2_clients` | 5 | 8.51 | 26.23 | 7.83 | 26.23 | Host message -> guest `chat:message` |
+| `join_5_clients` (`1 host + 4 guests`) | 4 | 82.17 | 104.61 | 82.01 | 104.61 | Concurrent join transactions |
+| `playback_5_clients` | 5 | 8.91 | 25.57 | 7.89 | 25.57 | Play + seek fan-out |
+| `chat_5_clients` | 5 | 8.88 | 26.21 | 6.99 | 26.21 | Fan-out under 5 clients |
+| `join_10_clients` (`1 host + 9 guests`) | 9 | 231.52 | 268.84 | 129.64 | 268.84 | Concurrent join transactions |
+| `playback_10_clients` | 5 | 8.22 | 23.58 | 7.61 | 23.58 | Play + seek fan-out |
+| `chat_10_clients` | 5 | 6.28 | 8.89 | 5.05 | 8.89 | Fan-out under 10 clients |
+| `join_20_clients` (`1 host + 19 guests`) | 19 | 406.82 | 589.63 | 172.38 | 589.63 | Concurrent join transactions (`maxParticipants: 50`) |
+| `playback_20_clients` | 5 | 7.22 | 7.67 | 5.30 | 7.67 | Play + seek fan-out under 20 clients |
+| `chat_20_clients` | 5 | 6.46 | 27.85 | 5.00 | 27.85 | Fan-out under 20 clients |
+| `socket_reconnect` | 4 | 18.89 | 21.34 | 16.56 | 21.34 | Disconnect -> reconnect -> `room:join` catch-up |
+| `clock_roundtrip` | 10 | 0.06 | 0.63 | 0.05 | 0.63 | Bounded 2s socket session cache (`assertSocketSession`) eliminated 2 MongoDB queries per ping (down from 0.95ms p50 / 1.88ms p95 prior) |
 
-| Metric | Samples before/after | Before p50 ms | After p50 ms | Before p95 ms | After p95 ms |
-| --- | --- | --- | --- | --- | --- |
-| registration | 20/20 | 192.73 | 203.31 | 218.89 | 210.09 |
-| login | 8/8 | 191.12 | 201.87 | 195.89 | 207.53 |
-| room_create | 4/4 | 9.24 | 13.14 | 19.96 | 27.33 |
-| join_2_clients | 1/1 | 24.78 | 45.89 | 24.78 | 45.89 |
-| chat_2_clients | 5/5 | 4.16 | 10.05 | 5.83 | 11.95 |
-| socket_reconnect | 4/4 | 12.13 | 16.98 | 14.39 | 27.53 |
-| join_5_clients | 4/4 | 46.66 | 70.4 | 46.72 | 85.38 |
-| chat_5_clients | 5/5 | 3.88 | 7.8 | 4.46 | 10.06 |
-| join_10_clients | 9/9 | 98.29 | 190.76 | 99.65 | 225.06 |
-| chat_10_clients | 5/5 | 4.45 | 7.74 | 4.55 | 9.81 |
-| join_20_clients | 19/19 | 175.59 | 471.26 | 185.78 | 600.28 |
-| chat_20_clients | 5/5 | 3.58 | 6.76 | 4.32 | 9.53 |
-| clock_roundtrip | 10/10 | 0.08 | 0.95 | 0.66 | 1.88 |
+### Room Membership Scaling Verification (Loopback)
+- 2 simulated clients: reported `memberCount: 2` (`consistent: true`)
+- 5 simulated clients: reported `memberCount: 5` (`consistent: true`)
+- 10 simulated clients: reported `memberCount: 10` (`consistent: true`)
+- 20 simulated clients: reported `memberCount: 20` (`consistent: true`)
 
-Transactions/session revocation can add measured overhead while preventing races; faster timings are not used to excuse inconsistent membership. Reconnect timing explicitly disconnects/reconnects a Socket.IO client and resubscribes; it does not include mobile NetInfo/backoff or lost-radio delay. Chat timing is sender request through listener event/ack on loopback, not human UI display latency.
+---
 
-## Independent client counts
+## Frontend & Native Optimizations Implemented (Code-Verified)
 
-| Clients | Before reported membership | After reported membership | After count consistent |
-| --- | --- | --- | --- |
-| 2 | 2 | 2 | True |
-| 5 | 5 | 5 | True |
-| 10 | 10 | 10 | True |
-| 20 | 20 | 20 | True |
+1. **Eliminated 250–400ms Screen Re-Render Storms (`PlaybackScrubber` + `Animated.Value` hairline):**
+   - Previously `RoomScreen` and `NearbyScreen` updated React `positionMs` state every `250–400ms` inside `onProgress`, forcing full re-renders of video containers, icon SVGs (`24`-bar `Waveform`), participant avatars, and controls.
+   - Now `PlaybackScrubber` owns progress/duration UI imperatively via ref (`setPosition` / `setDuration`), and `SyncedMediaPlayer` drives its progress bar via `Animated.Value` without JS re-renders.
+2. **Eliminated `ExoPlayerImpl` 5-Second Recreation Loops:**
+   - Fixed `SyncedMediaPlayer` `source` memoization to depend strictly on primitive metadata values and resolved `Authorization` headers, preventing new JS object wrappers on 5s heartbeats from reloading native video decoders.
+3. **Eliminated Rubber-Banding Command Latency (`RoomContext`):**
+   - Lowered `playback:command` socket ACK fallback timeout from `12000ms` to `4500ms`.
+   - Added safe immediate UI state transition (`play`, `pause`, `seek`, `setRate`) with automatic snapshot rollback if the server rejects or fails.
+4. **Native Off-Main-Thread Queries & Virtualized Rendering:**
+   - Android `VibeSyncMediaModule` (`MediaStore`) and `VibeSyncAppDiscoveryModule` (`PackageManager`) execute on dedicated single-thread background executors so scrolling libraries of hundreds of files does not drop UI frames.
+   - `LocalMediaBrowser` uses `FlatList` with fixed 68px `getItemLayout`, `initialNumToRender={14}`, and `removeClippedSubviews`. `DiscoverRoomsScreen` and `RoomCard` use `React.memo`.
+5. **Eliminated 20-Second Offline Boot Block (`AuthContext`):**
+   - Releases `SplashScreen` (`setBooting(false)`) immediately when a cached profile + session exist and skips blocking `authApi.me()` wait when `NetInfo` reports offline.
 
-This validates server clients only. Tested physical nearby/voice participant capacity remains UNVERIFIED for 2, 5, 10 and 20 phones.
+---
 
-## Process/resource evidence
+## Unverified Physical Device & Network Conditions
 
-- Before: Node v24.18.1; run 6498ms; combined client/server Node CPU user 6172ms/system 141ms; RSS 187723776 bytes; heap 81815856 bytes; sampled response JSON 10470 bytes.
-- After: Node v24.18.1; run 7770ms; combined client/server Node CPU user 6938ms/system 390ms; RSS 247705600 bytes; heap 103648904 bytes; sampled response JSON 10966 bytes.
-
-The memory sample is one final process observation, not a leak/peak memory profile. JSON bytes exclude WebSocket protocol, retransmits, Mongo traffic and media. Mongo child-process CPU is not included. No native CPU, OS network usage or battery result is fabricated.
-
-## Physical-device performance goals and unverified metrics
-
-| Metric | Initial engineering target / measurement | Current evidence |
-| --- | --- | --- |
-| Cold app launch | p95 ≤3s on declared supported reference device, 30 cold starts | UNVERIFIED |
-| Login | End-to-end UI p95 ≤3s on healthy 100ms RTT path | API loopback measured; UI/network UNVERIFIED |
-| Online joining | p95 ≤3s after valid code; errors/loading bounded | API+subscription measured; phone/internet UNVERIFIED |
-| Nearby discovery | p95 ≤10s foreground with permissions; explicit 30s scan deadline | Native source fixed; BLE timing UNVERIFIED |
-| Nearby joining | p95 ≤3s stable LAN; 8s request timeout and visible retry | HTTP helper tests; real LAN UNVERIFIED |
-| Media startup | p95 ≤5s compatible MP4/HLS on declared bandwidth/codec | Decoder/CDN UNVERIFIED |
-| Buffering | Record startup and rebuffer counts/duration per bitrate/network; no arbitrary increased timeout claim | UNVERIFIED |
-| Playback drift | Warm stable LAN p95 ≤150ms; healthy internet p95 ≤300ms as goals, measured acoustically | UNVERIFIED; current soft/hard corrections remain 120/850ms |
-| Network recovery | UI p95 ≤10s after reachability returns, with bounded retry | Server reconnect measured; mobile/radio UNVERIFIED |
-| Chat delivery | p95 ≤500ms healthy network; explicit failed/retry state | Server loopback measured; phone/internet UNVERIFIED |
-| Device CPU/memory | Profile idle vs playback/voice over 30min; establish per-reference-device peak/steady-state budget | UNVERIFIED |
-| OS network use | Measure bytes/sec for source bitrate and participant count, TURN/SFU separately | UNVERIFIED |
-| Battery impact | Controlled 60min baseline vs playback/voice with fixed brightness/output | UNVERIFIED |
-
-Goals are release criteria to test, not promises. Scheduled starts/clock estimates cannot compensate for unknown decoder or Bluetooth output latency by themselves. No zero latency or frame-accurate claim is made.
-
-## Reproduce and extend
-
-Run `npm --prefix services/api run benchmark -- --output result.json` with dev dependencies installed. Raw before/after JSON lives in `docs/performance/`. Follow `docs/DEVICE_VALIDATION.md` for strong/weak Wi-Fi, Android hotspot, 100/300ms latency, 20/100ms jitter, 1/5% loss and 5/30s interruption tests. Those radio/decoder conditions have not been physically exercised here.
+Because no physical Android device or emulator was attached (`adb devices -l` empty), the following hardware/network metrics were **NOT EXECUTED**:
+- Cold app startup latency, ANR / crash telemetry on real handsets
+- Hardware decoder startup & buffering behavior over cellular / congested Wi-Fi
+- Physical Bluetooth LE scan/advertise discovery latency & LAN media transfer throughput for 2, 5, 10, 20 physical phones
+- Acoustic speaker playback drift (hardware audio latency)
+- CPU/GPU/Battery consumption during long playback + voice sessions

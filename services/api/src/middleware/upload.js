@@ -9,9 +9,15 @@ const ApiError = require('../utils/ApiError');
 
 const AUDIO_TYPES = new Set([
   'audio/mpeg',
+  'audio/mp3',
+  'audio/x-mpeg',
   'audio/mp4',
+  'audio/x-m4a',
+  'audio/m4a',
   'audio/aac',
   'audio/ogg',
+  'audio/opus',
+  'application/ogg',
   'audio/wav',
   'audio/x-wav',
   'audio/webm',
@@ -21,6 +27,8 @@ const AUDIO_TYPES = new Set([
 
 const VIDEO_TYPES = new Set([
   'video/mp4',
+  'video/x-m4v',
+  'video/3gpp',
   'video/quicktime',
   'video/webm',
   'video/x-matroska',
@@ -35,15 +43,23 @@ function ensureUploadDir() {
 function extensionFor(mimetype, originalname) {
   const known = {
     'audio/mpeg': '.mp3',
+    'audio/mp3': '.mp3',
+    'audio/x-mpeg': '.mp3',
     'audio/mp4': '.m4a',
+    'audio/x-m4a': '.m4a',
+    'audio/m4a': '.m4a',
     'audio/aac': '.aac',
     'audio/ogg': '.ogg',
+    'audio/opus': '.opus',
+    'application/ogg': '.ogg',
     'audio/wav': '.wav',
     'audio/x-wav': '.wav',
     'audio/webm': '.weba',
     'audio/flac': '.flac',
     'audio/x-flac': '.flac',
     'video/mp4': '.mp4',
+    'video/x-m4v': '.m4v',
+    'video/3gpp': '.3gp',
     'video/quicktime': '.mov',
     'video/webm': '.webm',
     'video/x-matroska': '.mkv',

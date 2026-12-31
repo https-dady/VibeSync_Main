@@ -113,18 +113,27 @@ export default function DiscoverRoomsScreen({ navigation }) {
     </View>
   );
 
+  const renderRoomItem = useCallback(
+    ({ item }) => (
+      <RoomCard
+        room={item}
+        onPress={() => navigation.navigate('JoinRoom', { roomCode: item.roomId })}
+        style={styles.card}
+      />
+    ),
+    [navigation],
+  );
+
   return (
     <Screen contentContainerStyle={styles.content}>
       <FlatList
         data={rooms}
         keyExtractor={(item) => item.id || item.roomId}
-        renderItem={({ item }) => (
-          <RoomCard
-            room={item}
-            onPress={() => navigation.navigate('JoinRoom', { roomCode: item.roomId })}
-            style={styles.card}
-          />
-        )}
+        renderItem={renderRoomItem}
+        initialNumToRender={8}
+        maxToRenderPerBatch={8}
+        windowSize={5}
+        removeClippedSubviews
         ListHeaderComponent={header}
         ListEmptyComponent={
           loading ? (

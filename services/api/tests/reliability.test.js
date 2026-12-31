@@ -197,6 +197,14 @@ test('provider contracts reject web pages/private addresses and declare platform
   const host = await newUser(); const room = await createRoom(host);
   const post = (url, extra = {}) => request(server.app).post(`/api/rooms/${room.roomId}/media/url`).set(authed(host.accessToken)).send({ title: 'Authorized source', type: 'video', url, ...extra });
   for (const url of ['https://youtube.com/watch?v=123', 'https://127.0.0.1/file.mp4', 'https://[::1]/file.mp4', 'https://media.example.com/page']) await post(url).expect(400);
+  const yt = await post('https://youtube.com/watch?v=dQw4w9WgXcQ').expect(201);
+  expect(yt.body.media.provider).toBe('youtube-embed');
+  expect(yt.body.media.playbackCapabilities.synchronizedPlayback).toBe(true);
+  expect(yt.body.media.playbackCapabilities.mediaIdentifier).toBe('dQw4w9WgXcQ');
+  const spotify = await post('https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT', { type: 'audio' }).expect(201);
+  expect(spotify.body.media.provider).toBe('external-companion');
+  expect(spotify.body.media.playbackCapabilities.synchronizedPlayback).toBe(false);
+  expect(spotify.body.media.playbackCapabilities.drmRestricted).toBe(true);
   const dash = await post('https://media.example.com/file.mpd').expect(201);
   expect(dash.body.media.playbackCapabilities.supportedPlatforms).toEqual(['android']);
   const hls = await post('https://media.example.com/file.m3u8').expect(201);

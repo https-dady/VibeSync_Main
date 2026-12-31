@@ -30,6 +30,7 @@ const paths = {
   user: 'M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8Zm8 9a8 8 0 0 0-16 0',
   search: 'M11 19a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm10 2-4.35-4.35',
   volume: 'M11 5 6 9H2v6h4l5 4V5Zm4 3a5 5 0 0 1 0 8m3-11a9 9 0 0 1 0 14',
+  volumeOff: 'M11 5 6 9H2v6h4l5 4V5Zm6 4 5 6m0-6-5 6',
   wifi: 'M2 8.5a15 15 0 0 1 20 0M5 12a10 10 0 0 1 14 0M8.5 15.5a5 5 0 0 1 7 0M12 19h.01',
   bluetooth: 'm7 7 10 10-5 5V2l5 5L7 17',
   check: 'm4 12 5 5L20 6',
@@ -83,7 +84,12 @@ export function Dot({ size = 8, color = colors.yellow, style }) {
   );
 }
 
-export function Waveform({ width = 120, height = 32, color = colors.orange, bars = 18 }) {
+export const Waveform = React.memo(function Waveform({
+  width = 120,
+  height = 32,
+  color = colors.orange,
+  bars = 18,
+}) {
   return (
     <Svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
       {Array.from({ length: bars }).map((_, index) => {
@@ -103,4 +109,4 @@ export function Waveform({ width = 120, height = 32, color = colors.orange, bars
       })}
     </Svg>
   );
-}
+});

@@ -11,6 +11,7 @@ import com.facebook.react.ReactNativeHost
 import com.facebook.react.ReactPackage
 import com.facebook.react.defaults.DefaultReactHost.getDefaultReactHost
 import com.facebook.react.defaults.DefaultReactNativeHost
+import com.vibesync.media.VibeSyncMediaPackage
 import com.vibesync.nearby.VibeSyncNearbyPackage
 
 class MainApplication : Application(), ReactApplication {
@@ -20,6 +21,7 @@ class MainApplication : Application(), ReactApplication {
         override fun getPackages(): List<ReactPackage> =
             PackageList(this).packages.apply {
               add(VibeSyncNearbyPackage())
+              add(VibeSyncMediaPackage())
             }
 
         override fun getJSMainModuleName(): String = "index"

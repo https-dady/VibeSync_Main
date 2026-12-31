@@ -18,6 +18,7 @@ import {
 import { subscribeAuthEvents } from '../services/authEvents';
 import { ClockSync } from '../sync/ClockSync';
 import { useAuth } from './AuthContext';
+import { logDiag } from '../utils/diagnostics';
 
 const SocketContext = createContext(null);
 
@@ -116,7 +117,7 @@ export function SocketProvider({ children }) {
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
       if (state !== 'active') return;
-      clockRef.current.reset();
+      clockRef.current.markStale();
       setClockState(clockRef.current.snapshot());
       const client = socketRef.current;
       if (client?.connected) sampleClock(3);
@@ -196,6 +197,7 @@ export function SocketProvider({ children }) {
 
     const handleConnect = () => {
       connectedRef.current = true;
+      logDiag('socket', 'connected', { recovered: Boolean(client.recovered) });
 
       setConnected(true);
       setConnectionState('connected');
@@ -207,6 +209,7 @@ export function SocketProvider({ children }) {
     const handleDisconnect = (reason) => {
       connectedRef.current = false;
       setConnected(false);
+      logDiag('socket', 'disconnected', { reason, networkOnline: networkOnlineRef.current });
 
       setConnectionState(
         reason === 'io client disconnect'

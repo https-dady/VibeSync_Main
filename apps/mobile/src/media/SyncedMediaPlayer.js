@@ -7,7 +7,15 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Animated, Platform, Pressable, StyleSheet, View } from 'react-native';
+import {
+  ActivityIndicator,
+  Animated,
+  Platform,
+  Pressable,
+  StyleSheet,
+  View,
+} from 'react-native';
+import Slider from '@react-native-community/slider';
 import Video from 'react-native-video';
 import { WebView } from 'react-native-webview';
 import { mediaApi } from '../api/endpoints';
@@ -19,189 +27,477 @@ import AppText from '../components/AppText';
 import Icon, { Waveform } from '../components/Icon';
 import { decideCorrection, expectedPosition } from '../sync/PlaybackSync';
 import { HOST_HEARTBEAT_INTERVAL_MS } from '../config';
+import { formatDuration } from '../utils/format';
+import { logDiag } from '../utils/diagnostics';
+import {
+  buildSoundCloudHtml,
+  buildVimeoHtml,
+  buildYouTubeHtml,
+  classifyYouTubeError,
+  extractVimeoVideoId,
+  extractYouTubeVideoId,
+  findPlatformById,
+  launchThirdPartyApp,
+} from '../thirdParty';
 
 const DRM_SCHEMES = new Set(['widevine', 'fairplay']);
-const DIRECT_EXT_REGEX = /\.(?:mp4|m3u8|mpd|mp3|m4a|aac|wav|flac|mov|m4v|webm|mkv|ogg|ogv)(?:\?|$)/i;
-const DESKTOP_MOBILE_UA =
-  'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36';
+const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const RESIZE_MODES = [
+  { key: 'contain', label: 'FIT' },
+  { key: 'cover', label: 'FILL' },
+  { key: 'stretch', label: 'STRETCH' },
+];
 
-function extractYouTubeId(rawUrl) {
-  if (!rawUrl) return null;
-  const str = String(rawUrl).trim();
-  const patterns = [
-    /(?:youtube\.com\/watch\?.*v=|youtu\.be\/|youtube\.com\/embed\/|youtube\.com\/v\/|youtube\.com\/shorts\/|youtube\.com\/live\/)([a-zA-Z0-9_-]{11})/,
-  ];
-  for (const regex of patterns) {
-    const match = str.match(regex);
-    if (match?.[1]) return match[1];
-  }
-  return null;
-}
+const ANDROID_BUFFER_CONFIG = {
+  minBufferMs: 8000,
+  maxBufferMs: 30000,
+  bufferForPlaybackMs: 1500,
+  bufferForPlaybackAfterRebufferMs: 2500,
+  maxHeapAllocationPercent: 0.2,
+};
 
-function buildYouTubeHtml(videoId) {
-  return `<!DOCTYPE html>
-<html>
-<head>
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <style>
-    * { margin: 0; padding: 0; box-sizing: border-box; }
-    html, body, #player { width: 100%; height: 100%; background: #000; overflow: hidden; }
-  </style>
-</head>
-<body>
-  <div id="player"></div>
-  <script src="https://www.youtube.com/iframe_api"></script>
-  <script>
-    var player = null;
-    var ready = false;
-    var progressTimer = null;
+const IOS_VIDEO_CONFIG = {
+  preferredForwardBufferDuration: 6,
+};
 
-    function send(payload) {
-      if (window.ReactNativeWebView) {
-        window.ReactNativeWebView.postMessage(JSON.stringify(payload));
+const VideoControlsOverlay = React.memo(
+  forwardRef(function VideoControlsOverlay(
+    {
+      title,
+      fullscreen,
+      isHost,
+      paused,
+      loaded,
+      buffering,
+      synchronizing,
+      connectionState,
+      playbackStatus,
+      rate,
+      volume,
+      muted,
+      resizeMode,
+      initialDurationMs,
+      onTogglePlayPause,
+      onSkip,
+      onSeekCommit,
+      onSelectRate,
+      onCycleResizeMode,
+      onToggleMute,
+      onChangeVolume,
+      onToggleFullscreen,
+      onGuestBlocked,
+      onResetHideTimer,
+      onBackgroundTap,
+    },
+    ref,
+  ) {
+    const [posMs, setPosMs] = useState(0);
+    const [durMs, setDurMs] = useState(initialDurationMs || 0);
+    const [scrubbing, setScrubbing] = useState(false);
+    const [scrubMs, setScrubMs] = useState(0);
+    const [showSpeeds, setShowSpeeds] = useState(false);
+    const [showVolume, setShowVolume] = useState(false);
+    const scrubbingRef = useRef(false);
+
+    useEffect(() => {
+      if (initialDurationMs > 0 && durMs <= 0) {
+        setDurMs(initialDurationMs);
       }
-    }
+    }, [durMs, initialDurationMs]);
 
-    function onYouTubeIframeAPIReady() {
-      player = new YT.Player('player', {
-        videoId: '${videoId}',
-        playerVars: {
-          playsinline: 1,
-          controls: 1,
-          rel: 0,
-          modestbranding: 1,
-          enablejsapi: 1,
-          origin: 'https://www.youtube.com'
-        },
-        events: {
-          onReady: function() {
-            ready = true;
-            var dur = 0;
-            try { dur = player.getDuration() || 0; } catch (e) {}
-            send({ type: 'loaded', duration: dur });
-            progressTimer = setInterval(function() {
-              if (!ready || !player) return;
-              try {
-                send({
-                  type: 'progress',
-                  currentTime: player.getCurrentTime() || 0,
-                  duration: player.getDuration() || 0
-                });
-              } catch (e) {}
-            }, 400);
-          },
-          onStateChange: function(event) {
-            if (event.data === 3) send({ type: 'buffer', isBuffering: true });
-            else if (event.data === 1) send({ type: 'buffer', isBuffering: false });
-            else if (event.data === 0) send({ type: 'ended' });
-          },
-          onError: function(event) {
-            send({ type: 'error', message: 'YouTube playback error (' + event.data + ')' });
+    useImperativeHandle(
+      ref,
+      () => ({
+        setProgress(nextPosMs, nextDurMs) {
+          if (!scrubbingRef.current && Number.isFinite(nextPosMs)) {
+            setPosMs(Math.max(0, nextPosMs));
           }
-        }
-      });
-    }
+          if (Number.isFinite(nextDurMs) && nextDurMs > 0) {
+            setDurMs(nextDurMs);
+          }
+        },
+        reset() {
+          scrubbingRef.current = false;
+          setScrubbing(false);
+          setPosMs(0);
+          setDurMs(0);
+          setShowSpeeds(false);
+          setShowVolume(false);
+        },
+      }),
+      [],
+    );
 
-    window.__vibesyncCmd = function(cmd, val) {
-      if (!ready || !player) return;
-      try {
-        if (cmd === 'play') player.playVideo();
-        else if (cmd === 'pause') player.pauseVideo();
-        else if (cmd === 'seek') player.seekTo(Number(val) || 0, true);
-        else if (cmd === 'rate') player.setPlaybackRate(Number(val) || 1);
-      } catch (e) {}
-    };
-  </script>
-</body>
-</html>`;
-}
+    const maxDuration = Math.max(durMs || initialDurationMs || 0, 1);
+    const displayMs = scrubbing ? scrubMs : Math.min(posMs, maxDuration);
+    const currentResizeMeta =
+      RESIZE_MODES.find((item) => item.key === resizeMode) || RESIZE_MODES[0];
 
-const UNIVERSAL_WEB_INJECTED_JS = `
-(function() {
-  if (window.__vibesyncHooked) return;
-  window.__vibesyncHooked = true;
+    const statusBadge = !loaded
+      ? 'LOADING'
+      : buffering
+        ? 'BUFFERING'
+        : connectionState !== 'connected'
+          ? 'RECONNECTING'
+          : synchronizing
+            ? 'SYNCING'
+            : paused
+              ? playbackStatus === 'ended'
+                ? 'ENDED'
+                : 'PAUSED'
+              : 'LIVE';
 
-  var activeVideo = null;
-  var lastTime = -1;
+    return (
+      <Pressable
+        onPress={onBackgroundTap}
+        style={[styles.overlayBackdrop, fullscreen && styles.overlayBackdropFullscreen]}
+      >
+        {/* Top Bar */}
+        <View style={[styles.overlayTop, fullscreen && styles.overlayTopFullscreen]}>
+          <View style={styles.overlayTopLeft}>
+            {fullscreen ? (
+              <Pressable
+                onPress={() => onToggleFullscreen?.(false)}
+                accessibilityRole="button"
+                accessibilityLabel="Exit fullscreen"
+                hitSlop={10}
+                style={({ pressed }) => [
+                  styles.overlayIconBtn,
+                  pressed && styles.pressedBtn,
+                ]}
+              >
+                <Icon name="arrowLeft" size={18} color={colors.offWhite} />
+              </Pressable>
+            ) : null}
+            <View style={{ flex: 1, minWidth: 0 }}>
+              {fullscreen && title ? (
+                <AppText variant="label" weight="800" numberOfLines={1}>
+                  {title}
+                </AppText>
+              ) : null}
+              <View style={styles.overlayStatusRow}>
+                <View style={styles.statusChip}>
+                  <View
+                    style={[
+                      styles.statusDot,
+                      paused || buffering || !loaded ? styles.statusDotIdle : null,
+                    ]}
+                  />
+                  <AppText variant="micro" color={colors.offWhite}>
+                    {statusBadge}
+                  </AppText>
+                </View>
+                {!isHost ? (
+                  <View style={styles.hostSyncTag}>
+                    <Icon name="lock" size={10} color={colors.yellow} />
+                    <AppText variant="micro" color={colors.yellow}>
+                      HOST SYNC
+                    </AppText>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          </View>
 
-  function send(payload) {
-    if (window.ReactNativeWebView) {
-      window.ReactNativeWebView.postMessage(JSON.stringify(payload));
-    }
-  }
+          <View style={styles.overlayTopRight}>
+            <Pressable
+              onPress={() => {
+                onResetHideTimer?.();
+                onCycleResizeMode?.();
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Aspect ratio ${currentResizeMeta.label}`}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.overlayPillBtn,
+                pressed && styles.pressedBtn,
+              ]}
+            >
+              <AppText variant="micro" color={colors.offWhite}>
+                {currentResizeMeta.label}
+              </AppText>
+            </Pressable>
 
-  function findVideo(root) {
-    if (!root) return null;
-    var v = root.querySelector ? root.querySelector('video') : null;
-    if (v) return v;
-    var all = root.querySelectorAll ? root.querySelectorAll('*') : [];
-    for (var i = 0; i < all.length; i++) {
-      if (all[i].shadowRoot) {
-        var sv = findVideo(all[i].shadowRoot);
-        if (sv) return sv;
-      }
-    }
-    return null;
-  }
+            <Pressable
+              onPress={() => {
+                onResetHideTimer?.();
+                setShowVolume(false);
+                if (!isHost) {
+                  onGuestBlocked?.('Only the host controls playback speed');
+                  return;
+                }
+                setShowSpeeds((prev) => !prev);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={`Playback speed ${rate}x`}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.overlayPillBtn,
+                showSpeeds && styles.overlayPillBtnActive,
+                pressed && styles.pressedBtn,
+              ]}
+            >
+              <AppText
+                variant="micro"
+                color={showSpeeds ? colors.black : colors.offWhite}
+              >
+                {rate}×
+              </AppText>
+            </Pressable>
 
-  function attachVideo(v) {
-    if (!v || v === activeVideo) return;
-    activeVideo = v;
-    v.setAttribute('playsinline', 'true');
-    v.setAttribute('webkit-playsinline', 'true');
+            <Pressable
+              onPress={() => {
+                onResetHideTimer?.();
+                setShowSpeeds(false);
+                onToggleMute?.();
+              }}
+              onLongPress={() => {
+                onResetHideTimer?.();
+                setShowSpeeds(false);
+                setShowVolume((prev) => !prev);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={muted ? 'Unmute audio' : 'Mute audio'}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.overlayIconBtn,
+                pressed && styles.pressedBtn,
+              ]}
+            >
+              <Icon
+                name={muted || volume <= 0 ? 'volumeOff' : 'volume'}
+                size={16}
+                color={muted || volume <= 0 ? colors.orange : colors.offWhite}
+              />
+            </Pressable>
 
-    var reportMeta = function() {
-      if (isFinite(v.duration) && v.duration > 0) {
-        send({ type: 'loaded', duration: v.duration });
-      }
-    };
+            <Pressable
+              onPress={() => {
+                onResetHideTimer?.();
+                setShowSpeeds(false);
+                setShowVolume((prev) => !prev);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel="Adjust volume"
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.overlayPillBtn,
+                showVolume && styles.overlayPillBtnActive,
+                pressed && styles.pressedBtn,
+              ]}
+            >
+              <AppText
+                variant="micro"
+                color={showVolume ? colors.black : colors.textMuted}
+              >
+                {muted ? '0%' : `${Math.round(volume * 100)}%`}
+              </AppText>
+            </Pressable>
+          </View>
+        </View>
 
-    v.addEventListener('loadedmetadata', reportMeta);
-    v.addEventListener('durationchange', reportMeta);
-    v.addEventListener('waiting', function() { send({ type: 'buffer', isBuffering: true }); });
-    v.addEventListener('playing', function() { send({ type: 'buffer', isBuffering: false }); });
-    v.addEventListener('ended', function() { send({ type: 'ended' }); });
+        {/* Optional Popovers (Speed / Volume) */}
+        {showSpeeds ? (
+          <Pressable
+            onPress={(e) => e.stopPropagation()}
+            style={styles.inlinePopover}
+          >
+            {SPEED_OPTIONS.map((opt) => {
+              const active = Math.abs(rate - opt) < 0.01;
+              return (
+                <Pressable
+                  key={opt}
+                  accessibilityRole="button"
+                  accessibilityLabel={`Speed ${opt}x`}
+                  onPress={() => {
+                    onResetHideTimer?.();
+                    onSelectRate?.(opt);
+                    setShowSpeeds(false);
+                  }}
+                  style={[styles.popoverChip, active && styles.popoverChipActive]}
+                >
+                  <AppText
+                    variant="micro"
+                    color={active ? colors.black : colors.offWhite}
+                  >
+                    {opt}×
+                  </AppText>
+                </Pressable>
+              );
+            })}
+          </Pressable>
+        ) : null}
 
-    if (v.readyState >= 1) reportMeta();
-  }
+        {showVolume ? (
+          <Pressable
+            onPress={(e) => e.stopPropagation()}
+            style={styles.inlineVolumePopover}
+          >
+            <Icon
+              name={muted || volume <= 0 ? 'volumeOff' : 'volume'}
+              size={15}
+              color={colors.offWhite}
+            />
+            <Slider
+              style={styles.volumeSlider}
+              minimumValue={0}
+              maximumValue={1}
+              step={0.05}
+              value={muted ? 0 : volume}
+              minimumTrackTintColor={colors.orange}
+              maximumTrackTintColor={colors.borderStrong}
+              thumbTintColor={colors.yellow}
+              onValueChange={(val) => {
+                onResetHideTimer?.();
+                onChangeVolume?.(val);
+              }}
+              accessibilityLabel="Volume level"
+            />
+            <AppText variant="micro" color={colors.offWhite} style={{ width: 34, textAlign: 'right' }}>
+              {muted ? '0%' : `${Math.round(volume * 100)}%`}
+            </AppText>
+          </Pressable>
+        ) : null}
 
-  setInterval(function() {
-    var v = findVideo(document);
-    if (v && v !== activeVideo) attachVideo(v);
-    if (activeVideo) {
-      var ct = Number(activeVideo.currentTime) || 0;
-      var dur = isFinite(activeVideo.duration) ? activeVideo.duration : 0;
-      if (Math.abs(ct - lastTime) >= 0.05 || !activeVideo.paused) {
-        lastTime = ct;
-        send({ type: 'progress', currentTime: ct, duration: dur });
-      }
-    }
-  }, 400);
+        {/* Center Transport Controls */}
+        <View style={styles.overlayCenter}>
+          <Pressable
+            onPress={() => {
+              onResetHideTimer?.();
+              onSkip?.(-10000);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Seek back 10 seconds"
+            hitSlop={10}
+            style={({ pressed }) => [
+              styles.centerSmallBtn,
+              !isHost && styles.centerBtnLocked,
+              pressed && styles.pressedBtn,
+            ]}
+          >
+            <Icon name="skipBack" size={18} color={colors.offWhite} />
+            <AppText variant="micro" color={colors.textMuted} style={styles.skipBadge}>
+              10
+            </AppText>
+          </Pressable>
 
-  window.__vibesyncCmd = function(cmd, val) {
-    var v = activeVideo || findVideo(document);
-    if (!v) return;
-    try {
-      if (cmd === 'play') {
-        var p = v.play();
-        if (p && p.catch) {
-          p.catch(function() {
-            v.muted = true;
-            v.play().catch(function() {});
-          });
-        }
-      } else if (cmd === 'pause') {
-        v.pause();
-      } else if (cmd === 'seek') {
-        v.currentTime = Number(val) || 0;
-      } else if (cmd === 'rate') {
-        v.playbackRate = Number(val) || 1;
-      }
-    } catch (e) {}
-  };
-})();
-true;
-`;
+          <Pressable
+            onPress={() => {
+              onResetHideTimer?.();
+              onTogglePlayPause?.();
+            }}
+            accessibilityRole="button"
+            accessibilityLabel={paused ? 'Play video' : 'Pause video'}
+            hitSlop={8}
+            style={({ pressed }) => [
+              styles.centerPlayBtn,
+              !isHost && styles.centerBtnLocked,
+              pressed && { transform: [{ scale: 0.94 }] },
+            ]}
+          >
+            {buffering || !loaded ? (
+              <ActivityIndicator color={colors.black} size="small" />
+            ) : (
+              <Icon
+                name={paused ? 'play' : 'pause'}
+                size={24}
+                color={colors.black}
+              />
+            )}
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              onResetHideTimer?.();
+              onSkip?.(10000);
+            }}
+            accessibilityRole="button"
+            accessibilityLabel="Seek forward 10 seconds"
+            hitSlop={10}
+            style={({ pressed }) => [
+              styles.centerSmallBtn,
+              !isHost && styles.centerBtnLocked,
+              pressed && styles.pressedBtn,
+            ]}
+          >
+            <Icon name="skipForward" size={18} color={colors.offWhite} />
+            <AppText variant="micro" color={colors.textMuted} style={styles.skipBadge}>
+              10
+            </AppText>
+          </Pressable>
+        </View>
+
+        {/* Bottom Scrubber & Time + Fullscreen */}
+        <Pressable
+          onPress={(e) => e.stopPropagation()}
+          style={[styles.overlayBottom, fullscreen && styles.overlayBottomFullscreen]}
+        >
+          <View style={styles.scrubRow}>
+            <AppText variant="micro" color={colors.offWhite} style={styles.timeText}>
+              {formatDuration(displayMs)}
+            </AppText>
+            <Slider
+              style={styles.overlaySlider}
+              minimumValue={0}
+              maximumValue={maxDuration}
+              value={displayMs}
+              disabled={!isHost}
+              minimumTrackTintColor={colors.orange}
+              maximumTrackTintColor="rgba(241,243,245,0.28)"
+              thumbTintColor={isHost ? colors.yellow : colors.textFaint}
+              onSlidingStart={() => {
+                if (!isHost) return;
+                onResetHideTimer?.();
+                scrubbingRef.current = true;
+                setScrubbing(true);
+                setScrubMs(posMs);
+              }}
+              onValueChange={(val) => {
+                if (!isHost) return;
+                setScrubMs(val);
+              }}
+              onSlidingComplete={(val) => {
+                scrubbingRef.current = false;
+                setScrubbing(false);
+                if (!isHost) {
+                  onGuestBlocked?.('Only the host can seek');
+                  return;
+                }
+                const target = Math.round(val);
+                setPosMs(target);
+                onResetHideTimer?.();
+                onSeekCommit?.(target);
+              }}
+              accessibilityLabel="Video progress scrubber"
+            />
+            <AppText variant="micro" color={colors.textMuted} style={styles.timeText}>
+              {formatDuration(durMs || initialDurationMs)}
+            </AppText>
+            <Pressable
+              onPress={() => {
+                onResetHideTimer?.();
+                onToggleFullscreen?.(!fullscreen);
+              }}
+              accessibilityRole="button"
+              accessibilityLabel={fullscreen ? 'Exit fullscreen' : 'Play video fullscreen'}
+              hitSlop={10}
+              style={({ pressed }) => [
+                styles.fullscreenToggleBtn,
+                pressed && styles.pressedBtn,
+              ]}
+            >
+              <Icon
+                name={fullscreen ? 'minimize' : 'maximize'}
+                size={17}
+                color={colors.offWhite}
+              />
+            </Pressable>
+          </View>
+        </Pressable>
+      </Pressable>
+    );
+  }),
+);
 
 const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
   {
@@ -214,6 +510,9 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     style,
     onPosition,
     onDuration,
+    fullscreen = false,
+    onToggleFullscreen,
+    onGuestControlBlocked,
     reduceMotion = false,
     connectionState = 'connected',
   },
@@ -221,70 +520,177 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
 ) {
   const videoRef = useRef(null);
   const webViewRef = useRef(null);
+  const overlayRef = useRef(null);
 
-  const [headers, setHeaders] = useState({});
+  const mediaId = media?.id || null;
+  const mediaSource = media?.source || null;
+  const rawUrl =
+    mediaSource === 'upload' ? absoluteMediaUrl(media?.streamUrl) : media?.url;
+  const mediaMimeType = media?.mimeType || '';
+  const mediaProvider = media?.provider || '';
+  const mediaDurationMs = Number(media?.durationMs) || 0;
+  const mediaDrmScheme = String(media?.drmScheme || '').toLowerCase();
+  const mediaDrmLicenseUrl = media?.drmLicenseUrl || '';
+  const mediaDrmCertUrl = media?.drmCertificateUrl || '';
+  const mediaDrmContentId = media?.drmContentId || '';
+  const caps = media?.playbackCapabilities;
+
+  const [authState, setAuthState] = useState({ mediaId: null, authHeader: '' });
   const [paused, setPaused] = useState(true);
   const [rate, setRate] = useState(1);
-  const [duration, setDuration] = useState((media?.durationMs || 0) / 1000);
-  const [position, setPosition] = useState(0);
   const [buffering, setBuffering] = useState(false);
   const [error, setError] = useState(null);
+  const [errorDetail, setErrorDetail] = useState(null);
   const [loaded, setLoaded] = useState(false);
   const [retryVersion, setRetryVersion] = useState(0);
   const [synchronizing, setSynchronizing] = useState(false);
+  const [launchingExternal, setLaunchingExternal] = useState(false);
+
+  // Local visual/device-only player controls (never synced room-wide)
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [resizeMode, setResizeMode] = useState('contain');
 
   const positionRef = useRef(0);
+  const durationRef = useRef(mediaDurationMs / 1000);
   const playbackRef = useRef(playback);
   const mediaRef = useRef(media);
+  const pausedRef = useRef(paused);
+  const volumeRef = useRef(volume);
   const pulse = useRef(new Animated.Value(0.4)).current;
+  const progressAnim = useRef(new Animated.Value(0)).current;
+
+  const serverNowRef = useRef(serverNow);
+  const onPositionRef = useRef(onPosition);
+  const onDurationRef = useRef(onDuration);
+  const onCommandRef = useRef(onCommand);
+  const reportPositionRef = useRef(reportPosition);
+  const onGuestBlockedRef = useRef(onGuestControlBlocked);
+
+  serverNowRef.current = serverNow;
+  onPositionRef.current = onPosition;
+  onDurationRef.current = onDuration;
+  onCommandRef.current = onCommand;
+  reportPositionRef.current = reportPosition;
+  onGuestBlockedRef.current = onGuestControlBlocked;
+  playbackRef.current = playback;
+  mediaRef.current = media;
+  pausedRef.current = paused;
+  volumeRef.current = volume;
 
   const refreshingStreamRef = useRef(false);
   const streamRetryRef = useRef(false);
   const mountedRef = useRef(true);
   const loadedRef = useRef(false);
   const bufferingRef = useRef(false);
-  const lastSeekRef = useRef(0);
+  const lastDriftSeekRef = useRef(0);
   const retriesRef = useRef(0);
   const retryTimerRef = useRef(null);
-  const hostBufferPauseRef = useRef(null);
+  const hideControlsTimerRef = useRef(null);
+  const scheduledStartRef = useRef({ targetAt: 0, timer: null });
+  const prevSyncStateRef = useRef({
+    mediaId: null,
+    status: null,
+    sequence: null,
+    positionMs: 0,
+    updatedAt: null,
+    rate: 1,
+    durationMs: 0,
+  });
 
-  playbackRef.current = playback;
-  mediaRef.current = media;
-
-  const rawUrl =
-    media?.source === 'upload'
-      ? absoluteMediaUrl(media?.streamUrl)
-      : media?.url;
+  const clearScheduledStart = useCallback(() => {
+    if (scheduledStartRef.current.timer) {
+      clearTimeout(scheduledStartRef.current.timer);
+    }
+    scheduledStartRef.current = { targetAt: 0, timer: null };
+  }, []);
 
   const youtubeVideoId = useMemo(() => {
-    if (!media || media.source === 'upload') return null;
-    return extractYouTubeId(rawUrl);
-  }, [media, rawUrl]);
-
-  const isYouTube = Boolean(youtubeVideoId) || media?.provider === 'youtube-embed';
-
-  const isWebEmbed = useMemo(() => {
-    if (!media || media.source === 'upload' || isYouTube) return false;
+    if (!mediaId || mediaSource === 'upload') return null;
     if (
-      media.provider === 'web-embed' ||
-      media.playbackCapabilities?.urlResolution === 'embed'
+      caps?.mediaIdentifier &&
+      (mediaProvider === 'youtube-embed' || caps?.platformId === 'youtube')
     ) {
-      return true;
+      return caps.mediaIdentifier;
     }
-    if (!rawUrl) return false;
-    const hasDirectExt = DIRECT_EXT_REGEX.test(rawUrl);
-    const hasDirectMime = /^(?:video|audio)\/|mpegurl|dash\+xml/i.test(
-      String(media.mimeType || ''),
-    );
-    return !hasDirectExt && !hasDirectMime;
-  }, [isYouTube, media, rawUrl]);
+    return extractYouTubeVideoId(rawUrl);
+  }, [caps?.mediaIdentifier, caps?.platformId, mediaId, mediaProvider, mediaSource, rawUrl]);
 
-  const isNativePlayer = !isYouTube && !isWebEmbed;
+  const vimeoVideoId = useMemo(() => {
+    if (!mediaId || mediaProvider !== 'vimeo-embed') return null;
+    return caps?.mediaIdentifier || extractVimeoVideoId(rawUrl);
+  }, [caps?.mediaIdentifier, mediaId, mediaProvider, rawUrl]);
+
+  const isCompanion =
+    Boolean(mediaId) &&
+    (mediaProvider === 'external-companion' || caps?.integrationMode === 'external-handoff');
+
+  const isYouTube = Boolean(
+    mediaId &&
+      !isCompanion &&
+      (mediaProvider === 'youtube-embed' || (!mediaProvider && youtubeVideoId)) &&
+      youtubeVideoId,
+  );
+  const isVimeo = Boolean(
+    mediaId && !isCompanion && mediaProvider === 'vimeo-embed' && vimeoVideoId,
+  );
+  const isSoundCloud = Boolean(
+    mediaId && !isCompanion && mediaProvider === 'soundcloud-embed' && rawUrl,
+  );
+  const isLegacyWebEmbed = Boolean(
+    mediaId && !isCompanion && mediaProvider === 'web-embed' && rawUrl,
+  );
+  const isEmbedPlayer = isYouTube || isVimeo || isSoundCloud || isLegacyWebEmbed;
+  const isNativePlayer = Boolean(mediaId) && !isCompanion && !isEmbedPlayer;
   const isVideo = media?.type === 'video';
-  const unsupportedPlatform =
+
+  const supportedPlatforms = caps?.supportedPlatforms;
+  const unsupportedPlatform = Boolean(
     isNativePlayer &&
-    media?.playbackCapabilities?.supportedPlatforms &&
-    !media.playbackCapabilities.supportedPlatforms.includes(Platform.OS);
+      Array.isArray(supportedPlatforms) &&
+      !supportedPlatforms.includes(Platform.OS),
+  );
+
+  const updateProgressDisplay = useCallback(
+    (seconds, nextDuration = durationRef.current) => {
+      const ratio = nextDuration > 0 ? Math.min(1, Math.max(0, seconds / nextDuration)) : 0;
+      progressAnim.setValue(ratio);
+      overlayRef.current?.setProgress(
+        Math.round(seconds * 1000),
+        Math.round((nextDuration || 0) * 1000),
+      );
+    },
+    [progressAnim],
+  );
+
+  const resetHideTimer = useCallback(() => {
+    if (hideControlsTimerRef.current) {
+      clearTimeout(hideControlsTimerRef.current);
+      hideControlsTimerRef.current = null;
+    }
+    if (!pausedRef.current && loadedRef.current && !bufferingRef.current && isVideo) {
+      hideControlsTimerRef.current = setTimeout(() => {
+        if (mountedRef.current && !pausedRef.current && !bufferingRef.current) {
+          setControlsVisible(false);
+        }
+      }, 3500);
+    }
+  }, [isVideo]);
+
+  useEffect(() => {
+    if (paused || !loaded || buffering) {
+      if (hideControlsTimerRef.current) {
+        clearTimeout(hideControlsTimerRef.current);
+        hideControlsTimerRef.current = null;
+      }
+      if (!loaded || paused) {
+        setControlsVisible(true);
+      }
+    } else if (controlsVisible && isVideo) {
+      resetHideTimer();
+    }
+  }, [buffering, controlsVisible, isVideo, loaded, paused, resetHideTimer]);
 
   const sendWebCommand = useCallback((cmd, val = '') => {
     if (!webViewRef.current) return;
@@ -294,19 +700,26 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     );
   }, []);
 
-  const source = useMemo(() => {
-    if (!media || !isNativePlayer || unsupportedPlatform || !rawUrl) return null;
+  const authHeaderForUpload =
+    mediaSource === 'upload' && authState.mediaId === mediaId
+      ? authState.authHeader
+      : '';
+  const uploadAuthReady = mediaSource !== 'upload' || Boolean(authHeaderForUpload);
 
-    const drmScheme = String(media.drmScheme || '').toLowerCase();
+  const source = useMemo(() => {
+    if (!mediaId || !isNativePlayer || unsupportedPlatform || !rawUrl || !uploadAuthReady) {
+      return null;
+    }
+
     const drm =
-      DRM_SCHEMES.has(drmScheme) && media.drmLicenseUrl
+      DRM_SCHEMES.has(mediaDrmScheme) && mediaDrmLicenseUrl
         ? {
-            type: drmScheme,
-            licenseServer: media.drmLicenseUrl,
-            ...(drmScheme === 'fairplay'
+            type: mediaDrmScheme,
+            licenseServer: mediaDrmLicenseUrl,
+            ...(mediaDrmScheme === 'fairplay'
               ? {
-                  certificateUrl: media.drmCertificateUrl,
-                  contentId: media.drmContentId,
+                  certificateUrl: mediaDrmCertUrl,
+                  contentId: mediaDrmContentId,
                 }
               : {}),
           }
@@ -314,30 +727,46 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
 
     return {
       uri: rawUrl,
-      headers: media.source === 'upload' ? headers : undefined,
-      ...(media.mimeType === 'application/vnd.apple.mpegurl' ||
+      headers:
+        mediaSource === 'upload'
+          ? { Authorization: authHeaderForUpload }
+          : undefined,
+      ...(mediaMimeType === 'application/vnd.apple.mpegurl' ||
       /\.m3u8(?:\?|$)/i.test(rawUrl)
         ? { type: 'm3u8' }
-        : media.mimeType === 'application/dash+xml' ||
+        : mediaMimeType === 'application/dash+xml' ||
             /\.mpd(?:\?|$)/i.test(rawUrl)
           ? { type: 'mpd' }
           : {}),
       ...(drm ? { drm } : {}),
     };
-  }, [media, isNativePlayer, unsupportedPlatform, rawUrl, headers]);
+  }, [
+    authHeaderForUpload,
+    isNativePlayer,
+    mediaDrmCertUrl,
+    mediaDrmContentId,
+    mediaDrmLicenseUrl,
+    mediaDrmScheme,
+    mediaId,
+    mediaMimeType,
+    mediaSource,
+    rawUrl,
+    unsupportedPlatform,
+    uploadAuthReady,
+  ]);
 
-  const loadMediaHeaders = useCallback(async (forceRefresh = false) => {
+  const loadMediaHeaders = useCallback(async (targetMediaId, forceRefresh = false) => {
     try {
       const token = await getValidAccessToken({ forceRefresh });
-      if (!mountedRef.current) return;
-      setHeaders(token ? { Authorization: `Bearer ${token}` } : {});
+      if (!mountedRef.current) return null;
+      const headerValue = token ? `Bearer ${token}` : '';
+      setAuthState({ mediaId: targetMediaId, authHeader: headerValue });
       setError(null);
+      setErrorDetail(null);
       return token;
     } catch (refreshError) {
       if (mountedRef.current) {
-        setError(
-          refreshError?.message || 'Unable to refresh media authorization.',
-        );
+        setError(refreshError?.message || 'Unable to refresh media authorization.');
       }
       throw refreshError;
     }
@@ -348,8 +777,10 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     return () => {
       mountedRef.current = false;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      if (hideControlsTimerRef.current) clearTimeout(hideControlsTimerRef.current);
+      clearScheduledStart();
     };
-  }, []);
+  }, [clearScheduledStart]);
 
   useEffect(() => {
     let active = true;
@@ -358,60 +789,75 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     retriesRef.current = 0;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
 
-    if (media?.source === 'upload') {
+    if (mediaSource === 'upload' && mediaId) {
       mediaApi
         .authHeaders()
         .then((nextHeaders) => {
           if (active) {
-            setHeaders(nextHeaders);
+            setAuthState({
+              mediaId,
+              authHeader: nextHeaders?.Authorization || '',
+            });
             setError(null);
+            setErrorDetail(null);
           }
         })
         .catch(() => {
-          if (active) setHeaders({});
+          if (active) setAuthState({ mediaId, authHeader: '' });
         });
     } else {
-      setHeaders({});
+      setAuthState({ mediaId, authHeader: '' });
     }
 
     return () => {
       active = false;
     };
-  }, [media?.id, media?.source]);
+  }, [mediaId, mediaSource]);
 
   useEffect(() => {
     const unsubscribe = subscribeAuthEvents((event) => {
-      if (
-        event.type !== 'session:refreshed' &&
-        event.type !== 'session:updated'
-      ) {
+      if (event.type !== 'session:refreshed' && event.type !== 'session:updated') {
         return;
       }
       if (mediaRef.current?.source !== 'upload') return;
-      loadMediaHeaders(false).catch(() => {});
+      loadMediaHeaders(mediaRef.current.id, false).catch(() => {});
     });
 
     return unsubscribe;
   }, [loadMediaHeaders]);
 
   useEffect(() => {
-    setLoaded(false);
-    loadedRef.current = false;
+    logDiag('player', 'mediaReset', { mediaId, isCompanion });
+    clearScheduledStart();
+    setLoaded(isCompanion);
+    loadedRef.current = isCompanion;
     bufferingRef.current = false;
     setBuffering(false);
     setPaused(true);
-    lastSeekRef.current = 0;
-    hostBufferPauseRef.current = null;
+    setSynchronizing(false);
+    setControlsVisible(true);
+    lastDriftSeekRef.current = 0;
+    prevSyncStateRef.current = {
+      mediaId: null,
+      status: null,
+      sequence: null,
+      positionMs: 0,
+      updatedAt: null,
+      rate: 1,
+      durationMs: 0,
+    };
     setError(
       unsupportedPlatform
         ? 'This source is not supported on this platform. Ask the host to choose a compatible MP4, audio or HLS source.'
         : null,
     );
-    setPosition(0);
+    setErrorDetail(null);
     positionRef.current = 0;
-    setDuration((media?.durationMs || 0) / 1000);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [media?.id, unsupportedPlatform]);
+    const nextDur = mediaDurationMs / 1000;
+    durationRef.current = nextDur;
+    overlayRef.current?.reset();
+    updateProgressDisplay(0, nextDur);
+  }, [clearScheduledStart, isCompanion, mediaDurationMs, mediaId, unsupportedPlatform, updateProgressDisplay]);
 
   useEffect(() => {
     if (paused) {
@@ -444,8 +890,8 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
   }, [paused, pulse, reduceMotion]);
 
   const seekTo = useCallback(
-    (positionMs, toleranceMs = 180) => {
-      if (!loadedRef.current || !Number.isFinite(positionMs)) return;
+    (positionMs, toleranceMs = 180, { authoritative = false } = {}) => {
+      if (!loadedRef.current || !Number.isFinite(positionMs) || isCompanion) return;
 
       const seconds = Math.max(0, positionMs / 1000);
       if (Math.abs(positionRef.current - seconds) * 1000 < toleranceMs) {
@@ -455,57 +901,57 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
       if (isNativePlayer) {
         if (!videoRef.current) return;
         videoRef.current.seek(seconds);
-      } else {
+      } else if (isEmbedPlayer) {
         sendWebCommand('seek', seconds);
       }
 
-      lastSeekRef.current = Date.now();
+      if (!authoritative) {
+        lastDriftSeekRef.current = Date.now();
+      }
       positionRef.current = seconds;
-      setPosition(seconds);
-      onPosition?.(seconds);
+      updateProgressDisplay(seconds);
+      onPositionRef.current?.(seconds);
     },
-    [isNativePlayer, onPosition, sendWebCommand],
+    [isCompanion, isEmbedPlayer, isNativePlayer, sendWebCommand, updateProgressDisplay],
   );
 
   useImperativeHandle(
     ref,
     () => ({
-      seekTo,
+      seekTo: (posMs, tolMs) => seekTo(posMs, tolMs, { authoritative: true }),
       getPositionMs: () => Math.round(positionRef.current * 1000),
-      enterFullscreen: () => {
-        if (videoRef.current?.presentFullscreenPlayer) {
-          videoRef.current.presentFullscreenPlayer();
-        }
-      },
+      enterFullscreen: () => onToggleFullscreen?.(true),
+      exitFullscreen: () => onToggleFullscreen?.(false),
     }),
-    [seekTo],
+    [onToggleFullscreen, seekTo],
   );
 
-  // Sync play/pause/rate state to WebView players (YouTube + Universal Web)
+  // Sync play/pause/rate state to official embed players
   useEffect(() => {
-    if (isNativePlayer || !loaded) return;
+    if (!isEmbedPlayer || !loaded) return;
     sendWebCommand(paused ? 'pause' : 'play');
-  }, [isNativePlayer, loaded, paused, sendWebCommand]);
+  }, [isEmbedPlayer, loaded, paused, sendWebCommand]);
 
   useEffect(() => {
-    if (isNativePlayer || !loaded) return;
+    if (!isEmbedPlayer || !loaded) return;
     sendWebCommand('rate', rate);
-  }, [isNativePlayer, loaded, rate, sendWebCommand]);
+  }, [isEmbedPlayer, loaded, rate, sendWebCommand]);
 
   const applyExpectedPosition = useCallback(
     (force = false) => {
-      if (!loadedRef.current || bufferingRef.current) return;
+      if (!loadedRef.current || bufferingRef.current || isCompanion) return;
       const currentPlayback = playbackRef.current;
 
-      const durationMs =
+      const effectiveDurationMs =
         currentPlayback?.durationMs ||
         mediaRef.current?.durationMs ||
-        duration * 1000;
+        durationRef.current * 1000;
 
+      const nowMs = serverNowRef.current ? serverNowRef.current() : Date.now();
       const targetMs = expectedPosition(
         currentPlayback,
-        serverNow(),
-        durationMs,
+        nowMs,
+        effectiveDurationMs,
       );
 
       const currentMs = positionRef.current * 1000;
@@ -517,9 +963,22 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
         rate: currentPlayback?.rate || 1,
       });
 
-      if (force || correction.type === 'seek') {
-        if (!force && Date.now() - lastSeekRef.current < 5000) return;
-        seekTo(targetMs, 120);
+      if (force) {
+        if (Math.abs(currentMs - targetMs) >= 300) {
+          seekTo(targetMs, 180, { authoritative: true });
+        }
+        setRate(currentPlayback?.rate || 1);
+        setSynchronizing(false);
+        return;
+      }
+
+      if (correction.type === 'seek') {
+        if (Date.now() - lastDriftSeekRef.current < 2500) return;
+        logDiag('sync', 'driftHardSeek', {
+          driftMs: Math.round(correction.driftMs),
+          targetMs: Math.round(targetMs),
+        });
+        seekTo(targetMs, 220);
         setRate(currentPlayback?.rate || 1);
         setSynchronizing(true);
         return;
@@ -538,49 +997,133 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
       setSynchronizing(false);
       setRate(currentPlayback?.rate || 1);
     },
-    [duration, isHost, seekTo, serverNow],
+    [isCompanion, isHost, seekTo],
   );
 
+  const pbMediaId = playback?.mediaId || null;
+  const pbStatus = playback?.status || 'idle';
+  const pbPositionMs = Number(playback?.positionMs) || 0;
+  const pbComputedMs = playback?.computedPositionMs;
+  const pbDurationMs = Number(playback?.durationMs) || 0;
+  const pbRate = Number(playback?.rate) || 1;
+  const pbUpdatedAt = playback?.updatedAt || null;
+  const pbStartAt = Number(playback?.startAtServerMs) || 0;
+  const pbSequence = playback?.sequence ?? null;
+
   useEffect(() => {
-    if (!playback || !media || !loaded) {
+    if (!pbMediaId || !mediaId || !loaded || isCompanion) {
+      clearScheduledStart();
       setPaused(true);
       return;
     }
 
-    const mediaChanged = String(playback.mediaId) !== String(media.id);
-    if (mediaChanged) return;
+    if (String(pbMediaId) !== String(mediaId)) return;
 
-    if (playback.status === 'playing') {
-      const startsAt = Number(playback.startAtServerMs) || 0;
-      const delay = Math.max(0, startsAt - serverNow());
-      if (delay > 0) {
-        setPaused(true);
-        const timer = setTimeout(() => {
-          setPaused(false);
-          applyExpectedPosition(true);
-        }, Math.min(delay, 3000));
-        return () => clearTimeout(timer);
-      }
-      setPaused(false);
-    } else if (playback.status === 'paused' || playback.status === 'idle') {
-      setPaused(true);
-      setRate(playback.rate || 1);
-      seekTo(playback.computedPositionMs ?? playback.positionMs, 350);
-    } else if (playback.status === 'ended') {
-      setPaused(true);
-      setRate(playback.rate || 1);
-      seekTo(playback.durationMs || playback.positionMs, 350);
+    const nowMs = serverNowRef.current ? serverNowRef.current() : Date.now();
+    const prev = prevSyncStateRef.current;
+    const isInitialOrTransition =
+      prev.mediaId !== pbMediaId || prev.status !== pbStatus;
+
+    let anchorJumpMs = 0;
+    if (!isInitialOrTransition && prev.status === 'playing' && pbStatus === 'playing') {
+      const prevPredMs = expectedPosition(
+        prev,
+        nowMs,
+        prev.durationMs || durationRef.current * 1000,
+      );
+      const nextPredMs = expectedPosition(
+        {
+          status: pbStatus,
+          positionMs: pbPositionMs,
+          updatedAt: pbUpdatedAt,
+          rate: pbRate,
+          durationMs: pbDurationMs,
+        },
+        nowMs,
+        pbDurationMs || durationRef.current * 1000,
+      );
+      anchorJumpMs = Math.abs(nextPredMs - prevPredMs);
     }
-  }, [applyExpectedPosition, loaded, media, playback, seekTo, serverNow]);
+
+    prevSyncStateRef.current = {
+      mediaId: pbMediaId,
+      status: pbStatus,
+      sequence: pbSequence,
+      positionMs: pbPositionMs,
+      updatedAt: pbUpdatedAt,
+      rate: pbRate,
+      durationMs: pbDurationMs,
+    };
+
+    if (pbStatus === 'playing') {
+      const delay = pbStartAt > 0 ? Math.max(0, pbStartAt - nowMs) : 0;
+      if (!isHost && delay > 40) {
+        setPaused(true);
+        // Keep active scheduled start countdown intact across heartbeat/ACK clones.
+        if (
+          scheduledStartRef.current.timer &&
+          Math.abs(scheduledStartRef.current.targetAt - pbStartAt) <= 100
+        ) {
+          return;
+        }
+        clearScheduledStart();
+        const cappedDelay = Math.min(delay, 2500);
+        scheduledStartRef.current = {
+          targetAt: pbStartAt,
+          timer: setTimeout(() => {
+            scheduledStartRef.current = { targetAt: 0, timer: null };
+            if (!mountedRef.current || playbackRef.current?.status !== 'playing') return;
+            setPaused(false);
+            applyExpectedPosition(true);
+          }, cappedDelay),
+        };
+        return;
+      }
+
+      clearScheduledStart();
+      setPaused(false);
+      if (isInitialOrTransition || anchorJumpMs >= 700) {
+        applyExpectedPosition(true);
+      } else if (!isHost) {
+        applyExpectedPosition(false);
+      } else if (Math.abs(rate - pbRate) >= 0.01) {
+        setRate(pbRate);
+      }
+      return;
+    }
+
+    clearScheduledStart();
+    if (pbStatus === 'paused' || pbStatus === 'idle') {
+      setPaused(true);
+      setRate(pbRate);
+      seekTo(pbComputedMs ?? pbPositionMs, 350, { authoritative: true });
+    } else if (pbStatus === 'ended') {
+      setPaused(true);
+      setRate(pbRate);
+      seekTo(durationRef.current * 1000 || pbPositionMs, 350, { authoritative: true });
+    }
+  }, [
+    applyExpectedPosition,
+    clearScheduledStart,
+    isCompanion,
+    isHost,
+    loaded,
+    mediaId,
+    pbComputedMs,
+    pbDurationMs,
+    pbMediaId,
+    pbPositionMs,
+    pbRate,
+    pbSequence,
+    pbStartAt,
+    pbStatus,
+    pbUpdatedAt,
+    rate,
+    seekTo,
+  ]);
 
   useEffect(() => {
-    if (
-      isHost ||
-      !loaded ||
-      buffering ||
-      !playback ||
-      playback.status !== 'playing'
-    ) {
+    if (isHost || isCompanion || !loaded || buffering || pbStatus !== 'playing') {
       return undefined;
     }
 
@@ -590,77 +1133,91 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     );
 
     return () => clearInterval(timer);
-  }, [applyExpectedPosition, buffering, isHost, loaded, playback, synchronizing]);
+  }, [applyExpectedPosition, buffering, isCompanion, isHost, loaded, pbStatus, synchronizing]);
 
   useEffect(() => {
-    if (!isHost || playback?.status !== 'playing') {
+    if (!isHost || isCompanion || pbStatus !== 'playing') {
       return undefined;
     }
 
     const timer = setInterval(() => {
       if (loadedRef.current && !bufferingRef.current && positionRef.current > 0) {
-        reportPosition?.(positionRef.current * 1000);
+        reportPositionRef.current?.(positionRef.current * 1000);
       }
     }, HOST_HEARTBEAT_INTERVAL_MS);
 
     return () => clearInterval(timer);
-  }, [isHost, playback?.status, reportPosition]);
+  }, [isCompanion, isHost, pbStatus]);
 
   const onLoad = useCallback(
     (event) => {
+      logDiag('player', 'onLoad', {
+        mediaId: mediaRef.current?.id,
+        duration: event?.duration,
+      });
       setLoaded(true);
       loadedRef.current = true;
       bufferingRef.current = false;
       setBuffering(false);
       setError(null);
+      setErrorDetail(null);
 
       streamRetryRef.current = false;
       retriesRef.current = 0;
 
       const nextDuration =
-        event?.duration > 0
-          ? event.duration
-          : (media?.durationMs || 0) / 1000;
+        event?.duration > 0 ? event.duration : mediaDurationMs / 1000;
 
       if (nextDuration > 0) {
-        setDuration(nextDuration);
-        onDuration?.(Math.round(nextDuration * 1000));
+        durationRef.current = nextDuration;
+        onDurationRef.current?.(Math.round(nextDuration * 1000));
+        overlayRef.current?.setProgress(
+          Math.round(positionRef.current * 1000),
+          Math.round(nextDuration * 1000),
+        );
       }
 
       if (playbackRef.current?.status === 'playing') {
-        applyExpectedPosition(true);
+        const currentNow = serverNowRef.current ? serverNowRef.current() : Date.now();
+        const startAt = Number(playbackRef.current?.startAtServerMs) || 0;
+        const delay = !isHost && startAt > currentNow ? Math.min(startAt - currentNow, 2500) : 0;
+        if (delay <= 40) {
+          applyExpectedPosition(true);
+        }
       } else {
         seekTo(
           playbackRef.current?.computedPositionMs ??
             playbackRef.current?.positionMs ??
             0,
           260,
+          { authoritative: true },
         );
       }
     },
-    [applyExpectedPosition, media?.durationMs, onDuration, seekTo],
+    [applyExpectedPosition, isHost, mediaDurationMs, seekTo],
   );
 
   const onProgress = useCallback(
     (event) => {
-      positionRef.current = event.currentTime;
-      setPosition(event.currentTime);
-      onPosition?.(event.currentTime);
+      const nextTime = Number(event?.currentTime) || 0;
+      positionRef.current = nextTime;
+      updateProgressDisplay(nextTime);
+      onPositionRef.current?.(nextTime);
     },
-    [onPosition],
+    [updateProgressDisplay],
   );
 
   const onEnd = useCallback(() => {
     setPaused(true);
 
     if (isHost) {
-      onCommand
+      onCommandRef.current
         ?.('ended', {
-          positionMs: Math.round(duration * 1000),
+          positionMs: Math.round(durationRef.current * 1000),
         })
         .catch(() => {});
     }
-  }, [duration, isHost, onCommand]);
+  }, [isHost]);
 
   const onVideoError = useCallback(
     async (event) => {
@@ -668,6 +1225,11 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
         event?.error?.errorString ||
         event?.error?.localizedDescription ||
         'This media could not be played on this device.';
+
+      logDiag('player', 'onError', {
+        mediaId: mediaRef.current?.id,
+        description,
+      });
 
       setBuffering(false);
       bufferingRef.current = false;
@@ -684,7 +1246,7 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
         streamRetryRef.current = true;
 
         try {
-          await loadMediaHeaders(true);
+          await loadMediaHeaders(mediaRef.current.id, true);
           if (mountedRef.current) {
             setLoaded(false);
             setError(null);
@@ -692,7 +1254,7 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
           }
           return;
         } catch {
-          // Show original playback error below.
+          // Fall through to error overlay below.
         } finally {
           refreshingStreamRef.current = false;
         }
@@ -704,34 +1266,36 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
   );
 
   const retryPlayback = useCallback(() => {
-    if (unsupportedPlatform) return;
+    if (unsupportedPlatform || isCompanion) return;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    clearScheduledStart();
     setError(null);
+    setErrorDetail(null);
     loadedRef.current = false;
     bufferingRef.current = false;
     setLoaded(false);
     setBuffering(false);
     setPaused(true);
     setRetryVersion((version) => version + 1);
-  }, [unsupportedPlatform]);
+  }, [clearScheduledStart, isCompanion, unsupportedPlatform]);
 
   useEffect(() => {
-    if (!media || loaded || error || isWebEmbed) return undefined;
+    if (!mediaId || loaded || error || isEmbedPlayer || isCompanion) return undefined;
     const timer = setTimeout(() => {
       setError('Media took too long to load. Check the source or connection, then retry.');
       setPaused(true);
     }, 25000);
     return () => clearTimeout(timer);
-  }, [error, isWebEmbed, loaded, media, retryVersion]);
+  }, [error, isCompanion, isEmbedPlayer, loaded, mediaId, retryVersion]);
 
   useEffect(() => {
-    if (!buffering || error) return undefined;
+    if (!buffering || error || isCompanion) return undefined;
     const timer = setTimeout(() => {
       setError('Playback stalled. Check your connection, then retry.');
       setPaused(true);
     }, 30000);
     return () => clearTimeout(timer);
-  }, [buffering, error]);
+  }, [buffering, error, isCompanion]);
 
   useEffect(() => {
     if (
@@ -752,42 +1316,34 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     };
   }, [error, retryPlayback]);
 
+  // Decoupled buffering: NEVER send host 'pause' or force paused state during rebuffer.
   const onBuffer = useCallback(
     ({ isBuffering }) => {
-      bufferingRef.current = Boolean(isBuffering);
-      setBuffering(Boolean(isBuffering));
-      if (isHost && loadedRef.current && onCommand) {
-        if (
-          isBuffering &&
-          playbackRef.current?.status === 'playing' &&
-          !hostBufferPauseRef.current
-        ) {
-          hostBufferPauseRef.current = onCommand('pause', {
-            positionMs: Math.round(positionRef.current * 1000),
-          }).catch(() => null);
-        } else if (!isBuffering && hostBufferPauseRef.current) {
-          const pending = hostBufferPauseRef.current;
-          pending.then((pausedState) => {
-            if (hostBufferPauseRef.current !== pending) return;
-            hostBufferPauseRef.current = null;
-            if (
-              pausedState &&
-              !bufferingRef.current &&
-              mountedRef.current &&
-              Number(playbackRef.current?.sequence) <=
-                Number(pausedState.sequence)
-            ) {
-              onCommand('play').catch(() => {});
-            }
-          });
-        }
-      }
-      if (!isBuffering && loadedRef.current && !isHost) {
+      const next = Boolean(isBuffering);
+      if (bufferingRef.current === next) return;
+      bufferingRef.current = next;
+      setBuffering(next);
+      logDiag('player', next ? 'bufferStart' : 'bufferEnd', {
+        mediaId: mediaRef.current?.id,
+        positionMs: Math.round(positionRef.current * 1000),
+        status: playbackRef.current?.status,
+        isHost,
+      });
+      if (!next && loadedRef.current && !isHost && playbackRef.current?.status === 'playing') {
         applyExpectedPosition(false);
       }
     },
-    [applyExpectedPosition, isHost, onCommand],
+    [applyExpectedPosition, isHost],
   );
+
+  const onPlaybackStateChanged = useCallback((event) => {
+    logDiag('player', 'nativePlaybackState', {
+      isPlaying: Boolean(event?.isPlaying),
+      isSeeking: Boolean(event?.isSeeking),
+      jsPaused: pausedRef.current,
+      roomStatus: playbackRef.current?.status,
+    });
+  }, []);
 
   const onWebMessage = useCallback(
     (event) => {
@@ -796,9 +1352,10 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
         if (msg.type === 'loaded') {
           onLoad({ duration: Number(msg.duration) || 0 });
         } else if (msg.type === 'progress') {
-          if (Number(msg.duration) > 0 && duration <= 0) {
-            setDuration(Number(msg.duration));
-            onDuration?.(Math.round(Number(msg.duration) * 1000));
+          if (Number(msg.duration) > 0 && durationRef.current <= 0) {
+            const dur = Number(msg.duration);
+            durationRef.current = dur;
+            onDurationRef.current?.(Math.round(dur * 1000));
           }
           onProgress({ currentTime: Number(msg.currentTime) || 0 });
         } else if (msg.type === 'buffer') {
@@ -806,14 +1363,126 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
         } else if (msg.type === 'ended') {
           onEnd();
         } else if (msg.type === 'error') {
-          setError(msg.message || 'Embedded player failed to load this link.');
+          if (msg.provider === 'youtube-embed' && msg.errorCode !== undefined) {
+            const classified = classifyYouTubeError(msg.errorCode);
+            setErrorDetail(classified);
+            setError(classified.message);
+          } else {
+            setError(msg.message || 'Embedded player failed to load this link.');
+          }
         }
       } catch {
-        // Ignore non-JSON messages from third-party webpages
+        // Ignore malformed postMessage frames from external embeds.
       }
     },
-    [duration, onBuffer, onDuration, onEnd, onLoad, onProgress],
+    [onBuffer, onEnd, onLoad, onProgress],
   );
+
+  const handleOpenExternalApp = useCallback(async () => {
+    const targetUrl = caps?.deepLinkUrl || rawUrl;
+    const platformId = caps?.platformId || (isYouTube ? 'youtube' : undefined);
+    setLaunchingExternal(true);
+    try {
+      await launchThirdPartyApp({ platformId, url: targetUrl });
+    } catch {
+      // Launch errors surface gently; keep player stable.
+    } finally {
+      if (mountedRef.current) setLaunchingExternal(false);
+    }
+  }, [caps?.deepLinkUrl, caps?.platformId, isYouTube, rawUrl]);
+
+  // Overlay Control Handlers (synchronized vs strictly local)
+  const handleTogglePlayPause = useCallback(() => {
+    if (!isHost) {
+      onGuestBlockedRef.current?.('Only the host controls playback');
+      return;
+    }
+    const currentStatus = playbackRef.current?.status;
+    const actualMs = Math.round(positionRef.current * 1000);
+    if (currentStatus === 'playing') {
+      onCommandRef.current?.('pause', { positionMs: actualMs }).catch(() => {});
+    } else {
+      const restart = currentStatus === 'ended';
+      if (restart) seekTo(0, 0, { authoritative: true });
+      onCommandRef.current
+        ?.('play', { positionMs: restart ? 0 : actualMs })
+        .catch(() => {});
+    }
+  }, [isHost, seekTo]);
+
+  const handleSkip = useCallback(
+    (deltaMs) => {
+      if (!isHost) {
+        onGuestBlockedRef.current?.('Only the host can seek');
+        return;
+      }
+      const maxMs =
+        durationRef.current * 1000 ||
+        playbackRef.current?.durationMs ||
+        mediaRef.current?.durationMs ||
+        Number.MAX_SAFE_INTEGER;
+      const target = Math.max(
+        0,
+        Math.min(maxMs, Math.round(positionRef.current * 1000) + deltaMs),
+      );
+      seekTo(target, 0, { authoritative: true });
+      onCommandRef.current?.('seek', { positionMs: target }).catch(() => {});
+    },
+    [isHost, seekTo],
+  );
+
+  const handleSeekCommit = useCallback(
+    (targetMs) => {
+      if (!isHost) {
+        onGuestBlockedRef.current?.('Only the host can seek');
+        return;
+      }
+      const clamped = Math.max(0, Math.round(targetMs));
+      seekTo(clamped, 0, { authoritative: true });
+      onCommandRef.current?.('seek', { positionMs: clamped }).catch(() => {});
+    },
+    [isHost, seekTo],
+  );
+
+  const handleSelectRate = useCallback(
+    (nextRate) => {
+      if (!isHost) {
+        onGuestBlockedRef.current?.('Only the host controls playback speed');
+        return;
+      }
+      setRate(nextRate);
+      onCommandRef.current?.('setRate', { rate: nextRate }).catch(() => {});
+    },
+    [isHost],
+  );
+
+  const handleCycleResizeMode = useCallback(() => {
+    setResizeMode((prev) => {
+      const idx = RESIZE_MODES.findIndex((m) => m.key === prev);
+      return RESIZE_MODES[(idx + 1) % RESIZE_MODES.length].key;
+    });
+  }, []);
+
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      if (prev && volumeRef.current <= 0) setVolume(1);
+      return !prev;
+    });
+  }, []);
+
+  const handleChangeVolume = useCallback((val) => {
+    const clamped = Math.min(1, Math.max(0, Number(val) || 0));
+    setVolume(clamped);
+    setMuted(clamped <= 0);
+  }, []);
+
+  const handleVideoSurfaceTap = useCallback(() => {
+    setControlsVisible((prev) => {
+      const next = !prev;
+      if (next) resetHideTimer();
+      return next;
+    });
+  }, [resetHideTimer]);
 
   const playbackLabel = error
     ? 'FAILED'
@@ -829,8 +1498,11 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
               ? 'PAUSED'
               : 'PLAYING';
 
-  const progress = duration > 0 ? Math.min(1, position / duration) : 0;
-  const drmProtected = Boolean(media?.drmScheme);
+  const drmProtected = Boolean(mediaDrmScheme);
+  const progressWidth = progressAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0%', '100%'],
+  });
 
   if (!media) {
     return (
@@ -846,11 +1518,57 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     );
   }
 
+  if (isCompanion) {
+    const platformEntry = caps?.platformId ? findPlatformById(caps.platformId) : null;
+    const platformName = caps?.platformName || platformEntry?.name || 'Third-Party App';
+    return (
+      <View style={[styles.companionCard, style]}>
+        <View style={styles.companionBadge}>
+          <Icon name={platformEntry?.icon || 'share'} size={13} color={colors.yellow} />
+          <AppText variant="micro" color={colors.yellow}>
+            {platformName.toUpperCase()} · COMPANION HANDOFF
+          </AppText>
+        </View>
+
+        <AppText variant="h2" numberOfLines={2} style={styles.companionTitle}>
+          {media.title || platformName}
+        </AppText>
+
+        <AppText variant="caption" color={colors.textMuted} style={styles.companionDesc}>
+          {caps?.limitations?.[0] ||
+            'Open directly in the official app. DRM and platform restrictions prevent automated seek sync.'}
+        </AppText>
+
+        <Pressable
+          onPress={handleOpenExternalApp}
+          disabled={launchingExternal}
+          accessibilityRole="button"
+          accessibilityLabel={`Open in ${platformName}`}
+          style={({ pressed }) => [
+            styles.companionBtn,
+            pressed && { opacity: 0.85 },
+          ]}
+        >
+          <Icon name="share" size={16} color={colors.black} />
+          <AppText variant="label" color={colors.black}>
+            {launchingExternal ? 'Opening…' : `Open in ${platformName}`}
+          </AppText>
+        </Pressable>
+      </View>
+    );
+  }
+
   return (
-    <View style={[styles.container, style]}>
-      {isYouTube && youtubeVideoId ? (
+    <View
+      style={[
+        styles.container,
+        fullscreen && styles.containerFullscreen,
+        style,
+      ]}
+    >
+      {isYouTube ? (
         <WebView
-          key={`${media.id}:yt:${retryVersion}`}
+          key={`${mediaId}:yt:${retryVersion}`}
           ref={webViewRef}
           source={{
             html: buildYouTubeHtml(youtubeVideoId),
@@ -868,140 +1586,186 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
             setError('Could not load YouTube player. Check internet and retry.')
           }
         />
-      ) : isWebEmbed && rawUrl ? (
+      ) : isVimeo ? (
         <WebView
-          key={`${media.id}:web:${retryVersion}`}
+          key={`${mediaId}:vimeo:${retryVersion}`}
           ref={webViewRef}
-          source={{ uri: rawUrl }}
+          source={{
+            html: buildVimeoHtml(vimeoVideoId),
+            baseUrl: 'https://player.vimeo.com',
+          }}
           style={StyleSheet.absoluteFill}
-          userAgent={DESKTOP_MOBILE_UA}
           javaScriptEnabled
           domStorageEnabled
           allowsInlineMediaPlayback
           mediaPlaybackRequiresUserAction={false}
           allowsFullscreenVideo
-          thirdPartyCookiesEnabled
-          sharedCookiesEnabled
-          mixedContentMode="always"
           originWhitelist={['*']}
-          injectedJavaScript={UNIVERSAL_WEB_INJECTED_JS}
-          onLoadEnd={() => {
-            if (!loadedRef.current) {
-              onLoad({ duration: (media?.durationMs || 0) / 1000 });
-            }
-          }}
           onMessage={onWebMessage}
-          onError={() =>
-            setError('Could not load this webpage. Check the link and retry.')
-          }
+          onError={() => setError('Could not load Vimeo embed. Check internet and retry.')}
         />
-      ) : isVideo ? (
-        <>
-          {source ? (
-            <Video
-              key={`${media.id}:${retryVersion}`}
-              ref={videoRef}
-              source={source}
-              style={StyleSheet.absoluteFill}
-              paused={paused}
-              rate={rate}
-              volume={1}
-              muted={false}
-              resizeMode="contain"
-              repeat={false}
-              playInBackground={false}
-              playWhenInactive={false}
-              ignoreSilentSwitch="ignore"
-              progressUpdateInterval={400}
-              automaticallyWaitsToMinimizeStalling
-              {...(Platform.OS === 'android'
-                ? {
-                    bufferConfig: {
-                      minBufferMs: 5000,
-                      maxBufferMs: 20000,
-                      bufferForPlaybackMs: 1000,
-                      bufferForPlaybackAfterRebufferMs: 2000,
-                      maxHeapAllocationPercent: 0.2,
-                    },
-                  }
-                : { preferredForwardBufferDuration: 5 })}
-              onLoad={onLoad}
-              onProgress={onProgress}
-              onEnd={onEnd}
-              onError={onVideoError}
-              onBuffer={onBuffer}
-              {...(Platform.OS === 'android' ? { disableFocus: false } : {})}
-            />
-          ) : null}
-        </>
+      ) : isSoundCloud ? (
+        <WebView
+          key={`${mediaId}:sc:${retryVersion}`}
+          ref={webViewRef}
+          source={{
+            html: buildSoundCloudHtml(rawUrl),
+            baseUrl: 'https://w.soundcloud.com',
+          }}
+          style={StyleSheet.absoluteFill}
+          javaScriptEnabled
+          domStorageEnabled
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          originWhitelist={['*']}
+          onMessage={onWebMessage}
+          onError={() => setError('Could not load SoundCloud player. Check internet and retry.')}
+        />
+      ) : isLegacyWebEmbed ? (
+        <WebView
+          key={`${mediaId}:web:${retryVersion}`}
+          ref={webViewRef}
+          source={{ uri: rawUrl }}
+          style={StyleSheet.absoluteFill}
+          javaScriptEnabled
+          domStorageEnabled
+          allowsInlineMediaPlayback
+          mediaPlaybackRequiresUserAction={false}
+          allowsFullscreenVideo
+          originWhitelist={['*']}
+          onLoadEnd={() => {
+            if (!loadedRef.current) onLoad({ duration: durationRef.current });
+          }}
+          onError={() => setError('Could not load embedded media.')}
+        />
       ) : (
         <>
           {source ? (
             <Video
-              key={`${media.id}:${retryVersion}`}
+              key={`${mediaId}:${retryVersion}`}
               ref={videoRef}
               source={source}
-              style={styles.hiddenVideo}
+              style={isVideo ? StyleSheet.absoluteFill : styles.hiddenVideo}
               paused={paused}
               rate={rate}
-              volume={1}
+              volume={muted ? 0 : volume}
+              muted={muted}
+              resizeMode={isVideo ? resizeMode : 'contain'}
               repeat={false}
               playInBackground={false}
               playWhenInactive={false}
               ignoreSilentSwitch="ignore"
-              progressUpdateInterval={400}
+              progressUpdateInterval={300}
               automaticallyWaitsToMinimizeStalling
               {...(Platform.OS === 'android'
-                ? {
-                    bufferConfig: {
-                      minBufferMs: 5000,
-                      maxBufferMs: 20000,
-                      bufferForPlaybackMs: 1000,
-                      bufferForPlaybackAfterRebufferMs: 2000,
-                      maxHeapAllocationPercent: 0.2,
-                    },
-                  }
-                : { preferredForwardBufferDuration: 5 })}
+                ? { bufferConfig: ANDROID_BUFFER_CONFIG, disableFocus: true }
+                : IOS_VIDEO_CONFIG)}
               onLoad={onLoad}
               onProgress={onProgress}
               onEnd={onEnd}
               onError={onVideoError}
               onBuffer={onBuffer}
+              onPlaybackStateChanged={onPlaybackStateChanged}
             />
           ) : null}
 
-          <View style={styles.audioArt}>
-            <View style={styles.audioDisc}>
-              <Animated.View
-                style={[styles.audioGlow, { opacity: pulse }]}
-              />
+          {!isVideo ? (
+            <View style={styles.audioArt}>
+              <View style={styles.audioDisc}>
+                <Animated.View
+                  style={[styles.audioGlow, { opacity: pulse }]}
+                />
+                <Waveform
+                  width={128}
+                  height={46}
+                  color={colors.orange}
+                  bars={24}
+                />
 
-              <Waveform
-                width={128}
-                height={46}
-                color={colors.orange}
-                bars={24}
-              />
-
-              <AppText
-                variant="micro"
-                color={colors.textFaint}
-                style={styles.audioLabel}
-              >
-                {playbackLabel}
-                {isHost && playbackLabel === 'PLAYING' ? ' · HOST' : ''}
-              </AppText>
+                <AppText
+                  variant="micro"
+                  color={colors.textFaint}
+                  style={styles.audioLabel}
+                >
+                  {playbackLabel}
+                  {isHost && playbackLabel === 'PLAYING' ? ' · HOST' : ''}
+                </AppText>
+              </View>
             </View>
-          </View>
+          ) : null}
         </>
       )}
 
-      {(!loaded || buffering || synchronizing) && !error && !isWebEmbed ? (
+      {/* Distinguish buffering/loading cleanly when controls are hidden or audio is active */}
+      {(!loaded || buffering || synchronizing) &&
+      !error &&
+      !isEmbedPlayer &&
+      (!isVideo || !controlsVisible) ? (
         <View style={styles.centerOverlay} pointerEvents="none">
-          <AppText variant="caption" color={colors.textMuted}>
+          <ActivityIndicator color={colors.orange} size="small" />
+          <AppText variant="caption" color={colors.offWhite} style={{ marginTop: 6 }}>
             {playbackLabel.toLowerCase()}…
           </AppText>
         </View>
+      ) : null}
+
+      {/* Full Video Surface Tap & Controls Overlay */}
+      {isVideo && !isEmbedPlayer && !error ? (
+        controlsVisible ? (
+          <VideoControlsOverlay
+            ref={overlayRef}
+            title={media.title}
+            fullscreen={fullscreen}
+            isHost={isHost}
+            paused={paused}
+            loaded={loaded}
+            buffering={buffering}
+            synchronizing={synchronizing}
+            connectionState={connectionState}
+            playbackStatus={pbStatus}
+            rate={rate}
+            volume={volume}
+            muted={muted}
+            resizeMode={resizeMode}
+            initialDurationMs={pbDurationMs || mediaDurationMs}
+            onTogglePlayPause={handleTogglePlayPause}
+            onSkip={handleSkip}
+            onSeekCommit={handleSeekCommit}
+            onSelectRate={handleSelectRate}
+            onCycleResizeMode={handleCycleResizeMode}
+            onToggleMute={handleToggleMute}
+            onChangeVolume={handleChangeVolume}
+            onToggleFullscreen={onToggleFullscreen}
+            onGuestBlocked={onGuestControlBlocked}
+            onResetHideTimer={resetHideTimer}
+            onBackgroundTap={handleVideoSurfaceTap}
+          />
+        ) : (
+          <Pressable
+            onPress={handleVideoSurfaceTap}
+            accessibilityLabel="Show video controls"
+            style={StyleSheet.absoluteFill}
+          >
+            {onToggleFullscreen ? (
+              <Pressable
+                onPress={() => onToggleFullscreen(!fullscreen)}
+                accessibilityRole="button"
+                accessibilityLabel={fullscreen ? 'Exit fullscreen' : 'Play video fullscreen'}
+                hitSlop={10}
+                style={({ pressed }) => [
+                  styles.floatingFullscreenBtn,
+                  pressed && styles.pressedBtn,
+                ]}
+              >
+                <Icon
+                  name={fullscreen ? 'minimize' : 'maximize'}
+                  size={16}
+                  color={colors.offWhite}
+                />
+              </Pressable>
+            ) : null}
+          </Pressable>
+        )
       ) : null}
 
       {error ? (
@@ -1015,16 +1779,32 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
           >
             {error}
           </AppText>
-          <Pressable
-            onPress={retryPlayback}
-            accessibilityRole="button"
-            accessibilityLabel="Retry playback"
-            style={{ padding: 12 }}
-          >
-            <AppText variant="label" color={colors.orange}>
-              Retry playback
-            </AppText>
-          </Pressable>
+
+          <View style={styles.errorActions}>
+            <Pressable
+              onPress={retryPlayback}
+              accessibilityRole="button"
+              accessibilityLabel="Retry playback"
+              style={styles.errorActionBtn}
+            >
+              <AppText variant="label" color={colors.orange}>
+                Retry playback
+              </AppText>
+            </Pressable>
+
+            {errorDetail?.canOpenExternal && (isYouTube || rawUrl) ? (
+              <Pressable
+                onPress={handleOpenExternalApp}
+                accessibilityRole="button"
+                accessibilityLabel="Open in external app"
+                style={styles.errorActionBtn}
+              >
+                <AppText variant="label" color={colors.yellow}>
+                  Open in YouTube App
+                </AppText>
+              </Pressable>
+            ) : null}
+          </View>
 
           {drmProtected ? (
             <AppText
@@ -1032,8 +1812,7 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
               color={colors.textMuted}
               style={styles.drmText}
             >
-              {String(media.drmScheme).toUpperCase()} CONTENT · PROVIDER LICENSE
-              REQUIRED
+              {mediaDrmScheme.toUpperCase()} CONTENT · PROVIDER LICENSE REQUIRED
             </AppText>
           ) : null}
         </View>
@@ -1044,23 +1823,25 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
           <Icon name="shield" size={12} color={colors.yellow} />
 
           <AppText variant="micro" color={colors.yellow}>
-            {String(media.drmScheme).toUpperCase()}
+            {mediaDrmScheme.toUpperCase()}
           </AppText>
         </View>
       ) : null}
 
-      <View style={styles.progressTrack} pointerEvents="none">
-        <View style={[styles.progressFill, { width: `${progress * 100}%` }]} />
-      </View>
+      {!controlsVisible || !isVideo ? (
+        <View style={styles.progressTrack} pointerEvents="none">
+          <Animated.View style={[styles.progressFill, { width: progressWidth }]} />
+        </View>
+      ) : null}
     </View>
   );
 });
 
-export default SyncedMediaPlayer;
+export default React.memo(SyncedMediaPlayer);
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: colors.surface,
+    backgroundColor: colors.black,
     borderRadius: radius.lg,
     overflow: 'hidden',
     aspectRatio: 16 / 10,
@@ -1068,6 +1849,57 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     justifyContent: 'center',
     alignItems: 'center',
+  },
+
+  containerFullscreen: {
+    borderRadius: 0,
+    borderWidth: 0,
+    aspectRatio: undefined,
+    width: '100%',
+    height: '100%',
+    flex: 1,
+  },
+
+  companionCard: {
+    backgroundColor: colors.card,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    aspectRatio: 16 / 10,
+    padding: 20,
+    justifyContent: 'center',
+    alignItems: 'center',
+    gap: 10,
+  },
+
+  companionBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    backgroundColor: colors.yellowSoft,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+
+  companionTitle: {
+    textAlign: 'center',
+  },
+
+  companionDesc: {
+    textAlign: 'center',
+    maxWidth: 320,
+  },
+
+  companionBtn: {
+    marginTop: 4,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.orange,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderRadius: radius.md,
   },
 
   hiddenVideo: {
@@ -1110,9 +1942,246 @@ const styles = StyleSheet.create({
 
   centerOverlay: {
     ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0,0,0,0.28)',
+    backgroundColor: 'rgba(0,0,0,0.34)',
     alignItems: 'center',
     justifyContent: 'center',
+  },
+
+  overlayBackdrop: {
+    ...StyleSheet.absoluteFillObject,
+    backgroundColor: 'rgba(0,0,0,0.34)',
+    justifyContent: 'space-between',
+    padding: 10,
+  },
+
+  overlayBackdropFullscreen: {
+    paddingHorizontal: 22,
+    paddingVertical: 16,
+  },
+
+  overlayTop: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+
+  overlayTopFullscreen: {
+    paddingTop: 4,
+  },
+
+  overlayTopLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+  },
+
+  overlayStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+
+  statusChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(241,243,245,0.16)',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+
+  statusDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: colors.orange,
+  },
+
+  statusDotIdle: {
+    backgroundColor: colors.yellow,
+  },
+
+  hostSyncTag: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderRadius: 999,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+  },
+
+  overlayTopRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+
+  overlayIconBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(241,243,245,0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  overlayPillBtn: {
+    minHeight: 32,
+    paddingHorizontal: 9,
+    borderRadius: 16,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(241,243,245,0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  overlayPillBtnActive: {
+    backgroundColor: colors.yellow,
+    borderColor: colors.yellow,
+  },
+
+  inlinePopover: {
+    alignSelf: 'flex-end',
+    flexDirection: 'row',
+    gap: 6,
+    backgroundColor: 'rgba(12,12,14,0.92)',
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.md,
+    padding: 6,
+  },
+
+  inlineVolumePopover: {
+    alignSelf: 'flex-end',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: 'rgba(12,12,14,0.92)',
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.md,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    width: 210,
+  },
+
+  volumeSlider: {
+    flex: 1,
+    height: 30,
+  },
+
+  popoverChip: {
+    paddingHorizontal: 9,
+    paddingVertical: 6,
+    borderRadius: 10,
+    backgroundColor: 'rgba(241,243,245,0.08)',
+  },
+
+  popoverChipActive: {
+    backgroundColor: colors.orange,
+  },
+
+  overlayCenter: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 24,
+  },
+
+  centerSmallBtn: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: 'rgba(0,0,0,0.66)',
+    borderWidth: 1,
+    borderColor: 'rgba(241,243,245,0.18)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  centerPlayBtn: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.orange,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  centerBtnLocked: {
+    opacity: 0.65,
+  },
+
+  skipBadge: {
+    position: 'absolute',
+    bottom: 2,
+    fontSize: 8,
+  },
+
+  overlayBottom: {
+    backgroundColor: 'rgba(0,0,0,0.52)',
+    borderRadius: radius.md,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+
+  overlayBottomFullscreen: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+
+  scrubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+
+  overlaySlider: {
+    flex: 1,
+    height: 30,
+  },
+
+  timeText: {
+    minWidth: 38,
+    textAlign: 'center',
+  },
+
+  fullscreenToggleBtn: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(241,243,245,0.10)',
+  },
+
+  floatingFullscreenBtn: {
+    position: 'absolute',
+    bottom: 10,
+    right: 10,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(241,243,245,0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+
+  pressedBtn: {
+    opacity: 0.72,
+    transform: [{ scale: 0.94 }],
   },
 
   errorOverlay: {
@@ -1122,6 +2191,19 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     padding: 24,
     gap: 8,
+  },
+
+  errorActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    flexWrap: 'wrap',
+    justifyContent: 'center',
+  },
+
+  errorActionBtn: {
+    paddingHorizontal: 12,
+    paddingVertical: 10,
   },
 
   errorText: {
@@ -1182,4 +2264,4 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-}); 
+});

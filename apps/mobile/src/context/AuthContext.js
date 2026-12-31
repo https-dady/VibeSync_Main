@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import NetInfo from '@react-native-community/netinfo';
 import { authApi } from '../api/endpoints';
 import {
   clearSession,
@@ -62,7 +63,16 @@ export function AuthProvider({ children }) {
         return;
       }
       const cached = await getCachedUser();
-      if (cached && mounted.current) setUser(cached);
+      if (cached && mounted.current) {
+        setUser(cached);
+        // Never hold the user on SplashScreen waiting on network timeouts when offline;
+        // local/nearby media browsing works immediately while online session refreshes in background.
+        setBooting(false);
+      }
+      const net = await NetInfo.fetch().catch(() => null);
+      if (cached && net?.isConnected === false) {
+        return;
+      }
       const fresh = await authApi.me();
       if (mounted.current && authGeneration.current === generation) await applyUser(fresh);
     } catch (error) {

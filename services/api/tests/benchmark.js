@@ -50,6 +50,8 @@ async function main() {
       const created = await measure('room_create', () => server.request(server.app).post('/api/rooms').set(server.authed(host.accessToken)).send({ name: `Bench ${count}`, maxParticipants: 50, chatRateLimitPerMinute: 60 }).expect(201));
       const code = created.body.room.roomId;
       await server.emitAck(peers[0], 'room:join', { roomId: code });
+      const addedMedia = await measure('media_add_url', () => server.request(server.app).post(`/api/rooms/${code}/media/url`).set(server.authed(host.accessToken)).send({ title: 'Bench Stream', type: 'video', url: 'https://cdn.example.com/bench/stream.m3u8', durationMs: 300000 }).expect(201));
+      await server.emitAck(peers[0], 'playback:command', { roomId: code, action: 'setMedia', mediaId: addedMedia.body.media.id });
       await Promise.all(accounts.slice(1, count).map((account, index) => measure(`join_${count}_clients`, async () => {
         await server.request(server.app).post(`/api/rooms/${code.toLowerCase()}/join`).set(server.authed(account.accessToken)).send({}).expect(200);
         const result = await server.emitAck(peers[index + 1], 'room:join', { roomId: code });
@@ -58,6 +60,14 @@ async function main() {
       })));
       const room = await server.request(server.app).get(`/api/rooms/${code}`).set(server.authed(host.accessToken)).expect(200);
       capacity.push({ simulated_clients: count, reported_members: room.body.room.memberCount, membership_consistent: room.body.room.memberCount === count });
+      for (let index = 0; index < 5; index += 1) {
+        const synced = server.waitFor(peers[1], 'playback:state');
+        const pbStart = performance.now();
+        const pbAck = await server.emitAck(peers[0], 'playback:command', { roomId: code, action: index === 0 ? 'play' : 'seek', positionMs: (index + 1) * 5000 });
+        if (!pbAck.ok) throw new Error(pbAck.error?.message || 'Playback command failed');
+        await synced;
+        observe(`playback_${count}_clients`, performance.now() - pbStart);
+      }
       for (let index = 0; index < 5; index += 1) {
         const delivered = server.waitFor(peers[1], 'chat:message');
         const started = performance.now();

@@ -16,6 +16,7 @@ import { normalizeInviteCode } from '../utils/deepLinks';
 import { VoiceEngine } from '../voice/VoiceEngine';
 import { useAuth } from './AuthContext';
 import { useSocket } from './SocketContext';
+import { logDiag, startTiming } from '../utils/diagnostics';
 
 const RoomContext = createContext(null);
 
@@ -101,6 +102,10 @@ export function RoomProvider({ children }) {
   const enterInFlight = useRef(null);
   const pendingSignals = useRef([]);
   const roomNeedsRecovery = useRef(false);
+  const inFlightCommandsRef = useRef(0);
+  const commandEpochRef = useRef(0);
+  const commandChainRef = useRef(Promise.resolve());
+  const lastConfirmedPlaybackRef = useRef(null);
 
   const update = useCallback((patch) => {
     const next = typeof patch === 'function' ? patch(stateRef.current) : { ...stateRef.current, ...patch };
@@ -129,11 +134,23 @@ export function RoomProvider({ children }) {
   }, [user]);
 
   const applyPlayback = useCallback(
-    (playback) => {
+    (playback, meta = null) => {
       if (!playback) return;
+      if (inFlightCommandsRef.current > 0 && meta?.action === 'heartbeat') {
+        logDiag('sync', 'ignoredHeartbeatDuringCommand', { sequence: playback.sequence });
+        return;
+      }
       update((current) => {
         if (!current.room) return current;
-        if (!shouldApplyState(current.playback?.sequence, playback.sequence)) return current;
+        if (!shouldApplyState(current.playback?.sequence, playback.sequence)) {
+          logDiag('sync', 'duplicateOrStalePlayback', {
+            currentSequence: current.playback?.sequence,
+            incomingSequence: playback.sequence,
+            action: meta?.action || null,
+          });
+          return current;
+        }
+        lastConfirmedPlaybackRef.current = playback;
         let media = current.media;
         if (playback.media?.id && !media.some((item) => item.id === playback.media.id)) {
           media = [playback.media, ...media];
@@ -158,7 +175,7 @@ export function RoomProvider({ children }) {
   }, [update]);
 
   const createVoiceEngine = useCallback(
-    (room, members) => {
+    (room, members, { autoStart = true } = {}) => {
       if (!user) return null;
       if (voiceRef.current) {
         voiceRef.current.updateMembers(members);
@@ -183,10 +200,31 @@ export function RoomProvider({ children }) {
         },
       });
       voiceRef.current = engine;
-      engine.start(members).catch(() => {});
+      if (autoStart) {
+        engine.start(members).catch(() => {});
+      }
       return engine;
     },
     [emitAck, update, user],
+  );
+
+  const primeRoom = useCallback(
+    (roomPayload, membershipPayload) => {
+      if (!roomPayload || !membershipPayload || membershipPayload.status !== 'active') return;
+      const prev = stateRef.current.room;
+      const sameRoom = prev?.roomId === roomPayload.roomId;
+      update((current) => ({
+        ...(sameRoom ? current : initialState),
+        room: roomPayload,
+        membership: membershipPayload,
+        joined: sameRoom ? current.joined : false,
+        activating: true,
+        loading: false,
+        error: null,
+        evicted: null,
+      }));
+    },
+    [update],
   );
 
   const activate = useCallback(
@@ -195,6 +233,7 @@ export function RoomProvider({ children }) {
       const room = roomPayload;
       const membership = membershipPayload;
       const epoch = ++activationEpoch.current;
+      const endActivateTiming = startTiming('room', 'activateRoom', { roomId: room.roomId });
       const assertActive = () => {
         if (activationEpoch.current !== epoch || !userRef.current) {
           const error = new Error('Room entry was cancelled');
@@ -206,22 +245,26 @@ export function RoomProvider({ children }) {
         throw new Error('Your membership is not active yet');
       }
       const previousRoom = stateRef.current.room;
-      if (previousRoom?.roomId !== room.roomId) {
+      const sameRoom = previousRoom?.roomId === room.roomId;
+      if (!sameRoom) {
         if (previousRoom && socketRef.current?.connected) socketRef.current.emit('room:leave', { roomId: previousRoom.roomId }, () => {});
-        await stopVoice();
+        const previousVoice = voiceRef.current;
+        voiceRef.current = null;
+        remoteStreamsRef.current.clear();
+        if (previousVoice) previousVoice.stop().catch(() => {});
       }
       pendingSignals.current = [];
-      update({
-        ...initialState,
-        loading: true,
+      update((current) => ({
+        ...(sameRoom ? current : initialState),
+        loading: !sameRoom && !current.joined,
         activating: true,
         error: null,
         room,
         membership,
         pending: null,
-        joined: false,
+        joined: sameRoom ? current.joined : false,
         evicted: null,
-      });
+      }));
       try {
         const subscription = socketRef.current?.connected
           ? emitAck('room:join', { roomId: room.roomId })
@@ -280,9 +323,10 @@ export function RoomProvider({ children }) {
           joined: true,
         }));
         joinedRef.current = true;
-        await addRecentRoom({ ...room, role: membership.role }).catch(() => {});
+        addRecentRoom({ ...room, role: membership.role }).catch(() => {});
+        endActivateTiming({ joined: true });
 
-        const engine = createVoiceEngine(room, members);
+        const engine = createVoiceEngine(room, members, { autoStart: false });
         if (engine) {
           engine.updateMembers(members);
           engine.start(members).then(async () => {
@@ -301,11 +345,11 @@ export function RoomProvider({ children }) {
         throw error;
       }
     },
-    [createVoiceEngine, emitAck, stopVoice, update, user],
+    [createVoiceEngine, emitAck, update, user],
   );
 
   const enterRoom = useCallback(
-    async (roomCode, { password, message, join = true } = {}) => {
+    async (roomCode, { password, message, join = true, onReady } = {}) => {
       const code = normalizeInviteCode(roomCode);
       if (!code) throw new Error('Enter a valid 7-character room code (letters and digits 2–9)');
       if (enterInFlight.current) {
@@ -332,6 +376,10 @@ export function RoomProvider({ children }) {
         }
         assertEntry();
         if (details?.membership?.status === 'active') {
+          if (onReady) {
+            primeRoom(details.room, details.membership);
+            onReady({ room: details.room, membership: details.membership });
+          }
           return await activate(details.room, details.membership);
         }
         if (details?.membership?.status === 'pending') {
@@ -359,9 +407,15 @@ export function RoomProvider({ children }) {
           });
           return { state: 'pending', room: joined.room, membership: joined.membership };
         }
+        if (onReady) {
+          primeRoom(joined.room, joined.membership);
+          onReady({ room: joined.room, membership: joined.membership });
+        }
         return await activate(joined.room, joined.membership);
       } catch (error) {
-        if (error.code !== 'JOIN_CANCELLED') update({ loading: false, error: friendlyError(error) });
+        if (error.code !== 'JOIN_CANCELLED') {
+          update({ loading: false, joined: false, error: friendlyError(error) });
+        }
         error.friendlyMessage = friendlyError(error);
         throw error;
       }
@@ -371,7 +425,7 @@ export function RoomProvider({ children }) {
         if (enterInFlight.current?.promise === operation) enterInFlight.current = null;
       }
     },
-    [activate, update],
+    [activate, primeRoom, update],
   );
 
   const enterCreatedRoom = useCallback(
@@ -437,11 +491,11 @@ export function RoomProvider({ children }) {
     update({ joinRequests: requests });
   }, [update]);
 
-  const onlineSocket = useCallback(async (event, payload, restFallback) => {
+  const onlineSocket = useCallback(async (event, payload, restFallback, timeoutMs = 3500) => {
     const activeSocket = socketRef.current;
     if (activeSocket?.connected) {
       try {
-        return await emitAck(event, payload);
+        return await emitAck(event, payload, timeoutMs);
       } catch (socketError) {
         if (socketError.code !== 'NOT_CONNECTED' && socketError.code !== 'REALTIME_TIMEOUT') {
           throw socketError;
@@ -455,28 +509,97 @@ export function RoomProvider({ children }) {
   }, [emitAck]);
 
   const hostCommand = useCallback(
-    async (action, extras = {}) => {
-      const current = stateRef.current;
-      if (!current.room) throw new Error('No active room');
-      const command = { action, expectedSequence: current.playback?.sequence, ...extras };
-      if (action === 'play' && command.startAtServerMs === undefined) command.startAtServerMs = serverNow() + 600;
-      const payload = { roomId: current.room.roomId, ...command };
-      let response;
-      try {
-        response = await onlineSocket('playback:command', payload, () =>
-          roomsApi.playbackCommand(current.room.roomId, command).then((playback) => ({ playback })),
-        );
-      } catch (error) {
-        if (error.code === 'STALE_PLAYBACK' || error.response?.data?.error?.code === 'STALE_PLAYBACK') {
-          const snapshot = await roomsApi.playback(current.room.roomId);
-          applyPlayback(snapshot);
-        }
-        throw error;
+    (action, extras = {}) => {
+      const currentSnapshot = stateRef.current;
+      if (!currentSnapshot.room) {
+        return Promise.reject(new Error('No active room'));
       }
-      if (response?.playback) applyPlayback(response.playback);
-      return response?.playback;
+      const roomId = currentSnapshot.room.roomId;
+      const canOptimisticallyUpdate =
+        currentSnapshot.membership?.role === 'host' &&
+        currentSnapshot.playback &&
+        ['play', 'pause', 'seek', 'setRate'].includes(action);
+
+      const finishTiming = startTiming('sync', `hostCommand:${action}`, { roomId });
+      inFlightCommandsRef.current += 1;
+      commandEpochRef.current += 1;
+
+      if (canOptimisticallyUpdate) {
+        update((existing) => {
+          const rollbackSnapshot = existing.playback;
+          if (!rollbackSnapshot) return existing;
+          const nextStatus =
+            action === 'play'
+              ? 'playing'
+              : action === 'pause'
+                ? 'paused'
+                : rollbackSnapshot.status;
+          const nextPosition =
+            extras.positionMs !== undefined
+              ? extras.positionMs
+              : rollbackSnapshot.positionMs;
+          return {
+            ...existing,
+            playback: {
+              ...rollbackSnapshot,
+              status: nextStatus,
+              positionMs: nextPosition,
+              computedPositionMs: nextPosition,
+              rate: action === 'setRate' ? extras.rate : rollbackSnapshot.rate,
+              startAtServerMs: null,
+              updatedAt: new Date(serverNow()).toISOString(),
+            },
+          };
+        });
+      }
+
+      const execute = async () => {
+        const latest = stateRef.current;
+        if (!latest.room || latest.room.roomId !== roomId) {
+          throw new Error('Room closed before command could complete');
+        }
+        const command = {
+          action,
+          expectedSequence: latest.playback?.sequence,
+          ...extras,
+        };
+        const payload = { roomId, ...command };
+        const rollbackSnapshot = canOptimisticallyUpdate
+          ? lastConfirmedPlaybackRef.current || currentSnapshot.playback
+          : null;
+        try {
+          const response = await onlineSocket(
+            'playback:command',
+            payload,
+            () => roomsApi.playbackCommand(roomId, command).then((playback) => ({ playback })),
+            1500,
+          );
+          if (response?.playback) {
+            lastConfirmedPlaybackRef.current = response.playback;
+            applyPlayback(response.playback, { action });
+          }
+          finishTiming({ ok: true, sequence: response?.playback?.sequence });
+          return response?.playback;
+        } catch (error) {
+          if (rollbackSnapshot) {
+            update({ playback: rollbackSnapshot });
+          }
+          if (error.code === 'STALE_PLAYBACK' || error.response?.data?.error?.code === 'STALE_PLAYBACK') {
+            const snapshot = await roomsApi.playback(roomId).catch(() => null);
+            if (snapshot) applyPlayback(snapshot, { action: 'resync' });
+          }
+          finishTiming({ ok: false, errorCode: error?.code || 'ERR' });
+          throw error;
+        } finally {
+          inFlightCommandsRef.current = Math.max(0, inFlightCommandsRef.current - 1);
+        }
+      };
+
+      const queued = commandChainRef.current.then(execute, execute);
+      commandChainRef.current = queued.catch(() => {});
+      return queued;
     },
-    [applyPlayback, onlineSocket, serverNow],
+    [applyPlayback, onlineSocket, serverNow, update],
   );
 
   const reportHostPosition = useCallback(
@@ -484,15 +607,23 @@ export function RoomProvider({ children }) {
       const current = stateRef.current;
       if (!current.room || current.membership?.role !== 'host') return;
       if (current.playback?.status !== 'playing') return;
+      if (inFlightCommandsRef.current > 0) return;
       const activeSocket = socketRef.current;
       if (!activeSocket?.connected) return;
+      const epochAtStart = commandEpochRef.current;
       try {
         const response = await emitAck(
           'playback:heartbeat',
           { roomId: current.room.roomId, positionMs: Math.max(0, Math.round(positionMs)), sequence: current.playback.sequence },
-          8000,
+          5000,
         );
-        if (response?.playback) applyPlayback(response.playback);
+        if (
+          response?.playback &&
+          inFlightCommandsRef.current === 0 &&
+          commandEpochRef.current === epochAtStart
+        ) {
+          applyPlayback(response.playback, { action: 'heartbeat' });
+        }
       } catch {
         // Directional heartbeats are best effort; REST control still works.
       }
@@ -804,6 +935,61 @@ export function RoomProvider({ children }) {
     [update],
   );
 
+  const selectMedia = useCallback(
+    async (mediaId, options = {}) => {
+      const playback = await hostCommand('setMedia', {
+        mediaId,
+        ...(options.autoplay ? { autoplay: true } : {}),
+      });
+      return playback;
+    },
+    [hostCommand],
+  );
+
+  const uploadMultipleMedia = useCallback(
+    async (files = [], { selectFirst = true, onProgress } = {}) => {
+      const current = stateRef.current;
+      if (!current.room) throw new Error('No active room');
+      const list = Array.isArray(files) ? files : [files];
+      const uploaded = [];
+      const failed = [];
+
+      for (let index = 0; index < list.length; index += 1) {
+        const entry = list[index];
+        onProgress?.({ current: index + 1, total: list.length, title: entry.title || entry.name });
+        try {
+          const media = await mediaApi.upload(
+            current.room.roomId,
+            {
+              uri: entry.uri,
+              name: entry.name || 'media',
+              type: entry.mimeType || entry.type || 'video/mp4',
+            },
+            {
+              title: entry.title || entry.name || 'Room media',
+              mediaType: entry.mediaType || entry.type || 'video',
+              durationMs: entry.durationMs || 0,
+            },
+          );
+          uploaded.push(media);
+          update((existing) => ({
+            ...existing,
+            media: [media, ...existing.media.filter((item) => item.id !== media.id)],
+          }));
+        } catch (caught) {
+          failed.push({ item: entry, error: caught });
+        }
+      }
+
+      if (selectFirst && uploaded.length > 0 && !current.playback?.mediaId) {
+        await selectMedia(uploaded[0].id).catch(() => {});
+      }
+
+      return { uploaded, failed };
+    },
+    [selectMedia, update],
+  );
+
   const removeMedia = useCallback(
     async (mediaId) => {
       const current = stateRef.current;
@@ -817,12 +1003,23 @@ export function RoomProvider({ children }) {
     [update],
   );
 
-  const selectMedia = useCallback(
-    async (mediaId) => {
-      const playback = await hostCommand('setMedia', { mediaId });
-      return playback;
+  const stepQueue = useCallback(
+    async (direction = 1, autoplay = false) => {
+      const current = stateRef.current;
+      const list = current.media || [];
+      if (!list.length) return null;
+      const activeIndex = list.findIndex(
+        (item) => String(item.id) === String(current.playback?.mediaId),
+      );
+      const nextIndex =
+        activeIndex < 0
+          ? 0
+          : (activeIndex + (direction >= 0 ? 1 : -1) + list.length) % list.length;
+      const target = list[nextIndex];
+      if (!target) return null;
+      return selectMedia(target.id, { autoplay });
     },
-    [hostCommand],
+    [selectMedia],
   );
 
   const enableMic = useCallback(async () => {
@@ -861,7 +1058,15 @@ export function RoomProvider({ children }) {
       String(payload.roomId).toUpperCase() === String(stateRef.current.room.roomId).toUpperCase();
 
     const onPlayback = (payload) => {
-      if (inRoom(payload)) applyPlayback(payload.playback);
+      if (inRoom(payload)) {
+        logDiag('sync', 'socketPlaybackState', {
+          action: payload.action,
+          status: payload.playback?.status,
+          sequence: payload.playback?.sequence,
+          positionMs: payload.playback?.positionMs,
+        });
+        applyPlayback(payload.playback, { action: payload.action });
+      }
     };
 
     const onMemberJoined = (payload) => {
@@ -1316,6 +1521,7 @@ export function RoomProvider({ children }) {
       me: user,
       enterRoom,
       enterCreatedRoom,
+      primeRoom,
       leaveRoom,
       clearRoom,
       refreshRoom,
@@ -1339,8 +1545,10 @@ export function RoomProvider({ children }) {
       endRoom,
       addUrlMedia,
       uploadMedia,
+      uploadMultipleMedia,
       removeMedia,
       selectMedia,
+      stepQueue,
       enableMic,
       disableMic,
       toggleMic,
@@ -1357,6 +1565,7 @@ export function RoomProvider({ children }) {
     user,
     enterRoom,
     enterCreatedRoom,
+    primeRoom,
     leaveRoom,
     clearRoom,
     refreshRoom,
@@ -1380,8 +1589,10 @@ export function RoomProvider({ children }) {
     endRoom,
     addUrlMedia,
     uploadMedia,
+    uploadMultipleMedia,
     removeMedia,
     selectMedia,
+    stepQueue,
     enableMic,
     disableMic,
     toggleMic,

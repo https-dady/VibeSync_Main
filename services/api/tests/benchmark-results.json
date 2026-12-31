@@ -1,0 +1,174 @@
+{
+  "measured_at": "2026-12-23T06:24:09.356Z",
+  "node": "v24.18.1",
+  "environment": "Windows loopback Node API + independent Socket.IO clients + ephemeral MongoDB; Redis disabled; rate limits disabled by test environment",
+  "duration_ms": 8905,
+  "metrics": {
+    "registration": {
+      "count": 20,
+      "p50_ms": 215.01,
+      "p95_ms": 252.93,
+      "min_ms": 204.63,
+      "max_ms": 261.03
+    },
+    "login": {
+      "count": 8,
+      "p50_ms": 207.47,
+      "p95_ms": 224.32,
+      "min_ms": 205.53,
+      "max_ms": 224.32
+    },
+    "room_create": {
+      "count": 4,
+      "p50_ms": 14.89,
+      "p95_ms": 31.76,
+      "min_ms": 14.8,
+      "max_ms": 31.76
+    },
+    "media_add_url": {
+      "count": 4,
+      "p50_ms": 14.25,
+      "p95_ms": 30.76,
+      "min_ms": 12.86,
+      "max_ms": 30.76
+    },
+    "join_2_clients": {
+      "count": 1,
+      "p50_ms": 39.49,
+      "p95_ms": 39.49,
+      "min_ms": 39.49,
+      "max_ms": 39.49
+    },
+    "playback_2_clients": {
+      "count": 5,
+      "p50_ms": 9.61,
+      "p95_ms": 26.22,
+      "min_ms": 8.39,
+      "max_ms": 26.22
+    },
+    "chat_2_clients": {
+      "count": 5,
+      "p50_ms": 8.51,
+      "p95_ms": 26.23,
+      "min_ms": 7.83,
+      "max_ms": 26.23
+    },
+    "socket_reconnect": {
+      "count": 4,
+      "p50_ms": 18.89,
+      "p95_ms": 21.34,
+      "min_ms": 16.56,
+      "max_ms": 21.34
+    },
+    "join_5_clients": {
+      "count": 4,
+      "p50_ms": 82.17,
+      "p95_ms": 104.61,
+      "min_ms": 82.01,
+      "max_ms": 104.61
+    },
+    "playback_5_clients": {
+      "count": 5,
+      "p50_ms": 8.91,
+      "p95_ms": 25.57,
+      "min_ms": 7.89,
+      "max_ms": 25.57
+    },
+    "chat_5_clients": {
+      "count": 5,
+      "p50_ms": 8.88,
+      "p95_ms": 26.21,
+      "min_ms": 6.99,
+      "max_ms": 26.21
+    },
+    "join_10_clients": {
+      "count": 9,
+      "p50_ms": 231.52,
+      "p95_ms": 268.84,
+      "min_ms": 129.64,
+      "max_ms": 268.84
+    },
+    "playback_10_clients": {
+      "count": 5,
+      "p50_ms": 8.22,
+      "p95_ms": 23.58,
+      "min_ms": 7.61,
+      "max_ms": 23.58
+    },
+    "chat_10_clients": {
+      "count": 5,
+      "p50_ms": 6.28,
+      "p95_ms": 8.89,
+      "min_ms": 5.05,
+      "max_ms": 8.89
+    },
+    "join_20_clients": {
+      "count": 19,
+      "p50_ms": 406.82,
+      "p95_ms": 589.63,
+      "min_ms": 172.38,
+      "max_ms": 589.63
+    },
+    "playback_20_clients": {
+      "count": 5,
+      "p50_ms": 7.22,
+      "p95_ms": 7.67,
+      "min_ms": 5.3,
+      "max_ms": 7.67
+    },
+    "chat_20_clients": {
+      "count": 5,
+      "p50_ms": 6.46,
+      "p95_ms": 27.85,
+      "min_ms": 5,
+      "max_ms": 27.85
+    },
+    "clock_roundtrip": {
+      "count": 10,
+      "p50_ms": 0.06,
+      "p95_ms": 0.63,
+      "min_ms": 0.05,
+      "max_ms": 0.63
+    }
+  },
+  "capacity": [
+    {
+      "simulated_clients": 2,
+      "reported_members": 2,
+      "membership_consistent": true
+    },
+    {
+      "simulated_clients": 5,
+      "reported_members": 5,
+      "membership_consistent": true
+    },
+    {
+      "simulated_clients": 10,
+      "reported_members": 10,
+      "membership_consistent": true
+    },
+    {
+      "simulated_clients": 20,
+      "reported_members": 20,
+      "membership_consistent": true
+    }
+  ],
+  "node_process": {
+    "cpu_user_ms": 6859,
+    "cpu_system_ms": 922,
+    "rss_bytes": 223154176,
+    "heap_used_bytes": 65551032
+  },
+  "sampled_response_json_bytes": 14314,
+  "unverified": [
+    "native startup",
+    "BLE discovery",
+    "LAN/hotspot media transfer",
+    "decoder startup/buffering",
+    "acoustic playback drift",
+    "packet loss",
+    "OS network bytes",
+    "battery",
+    "physical participant capacity"
+  ]
+}

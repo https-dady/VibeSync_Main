@@ -35,6 +35,7 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.bridge.WritableArray
@@ -251,6 +252,80 @@ class VibeSyncNearbyModule(private val reactContext: ReactApplicationContext) :
   }
 
   @ReactMethod
+  fun addMediaItems(items: ReadableArray, promise: Promise) {
+    val active = host
+    if (active == null) {
+      promise.reject("E_NO_LOCAL_SESSION", "There is no active nearby host session.")
+      return
+    }
+    val specs = parseQueueReadableArray(items)
+    if (specs.isEmpty()) {
+      promise.reject("E_INVALID_MEDIA", "Select one or more valid audio or video files.")
+      return
+    }
+    executor.execute {
+      try {
+        val (imported, skipped) = importQueueEntries(specs, active.sessionDir)
+        if (imported.isEmpty()) {
+          val reason = skipped.firstOrNull() ?: "None of the selected media files could be read."
+          mainHandler.post { promise.reject("E_INVALID_MEDIA", reason) }
+          return@execute
+        }
+        active.addMediaItems(imported)
+        val result = sessionEnvelope(active).apply {
+          putInt("addedCount", imported.size)
+          putInt("skippedCount", skipped.size)
+          if (skipped.isNotEmpty()) putString("warning", skipped.joinToString("; "))
+        }
+        mainHandler.post { promise.resolve(result) }
+      } catch (error: Exception) {
+        mainHandler.post {
+          promise.reject("E_NEARBY_MEDIA", error.message ?: "Could not add selected media files.", error)
+        }
+      }
+    }
+  }
+
+  @ReactMethod
+  fun selectMediaItem(itemId: String, options: ReadableMap?, promise: Promise) {
+    val active = host
+    if (active == null) {
+      promise.reject("E_NO_LOCAL_SESSION", "There is no active nearby host session.")
+      return
+    }
+    try {
+      val autoplay = options?.hasKey("autoplay") == true && options.getBoolean("autoplay")
+      val selected = active.selectMedia(itemId, autoplay)
+      if (!selected) {
+        promise.reject("E_MEDIA_NOT_FOUND", "That track is no longer in the nearby queue.")
+        return
+      }
+      promise.resolve(sessionEnvelope(active))
+    } catch (error: Exception) {
+      promise.reject("E_NEARBY_MEDIA", error.message ?: "Could not switch nearby track.", error)
+    }
+  }
+
+  @ReactMethod
+  fun removeMediaItem(itemId: String, promise: Promise) {
+    val active = host
+    if (active == null) {
+      promise.reject("E_NO_LOCAL_SESSION", "There is no active nearby host session.")
+      return
+    }
+    try {
+      val removed = active.removeMedia(itemId)
+      if (!removed) {
+        promise.reject("E_MEDIA_NOT_FOUND", "That track was not found or cannot be removed.")
+        return
+      }
+      promise.resolve(sessionEnvelope(active))
+    } catch (error: Exception) {
+      promise.reject("E_NEARBY_MEDIA", error.message ?: "Could not remove track.", error)
+    }
+  }
+
+  @ReactMethod
   fun updatePlayback(playback: ReadableMap, promise: Promise) {
     val active = host
     if (active == null) {
@@ -381,13 +456,83 @@ promise.resolve(result)
     }
   }
 
+  private data class QueueSpec(
+    val source: String,
+    val title: String,
+    val mediaType: String,
+    val mimeType: String?,
+    val durationMs: Long,
+  )
+
+  private fun parseQueueReadableArray(array: ReadableArray?): List<QueueSpec> {
+    if (array == null) return emptyList()
+    val specs = mutableListOf<QueueSpec>()
+    for (index in 0 until array.size()) {
+      val entry = array.getMap(index) ?: continue
+      val path = entry.getString("path") ?: entry.getString("uri") ?: continue
+      val title = sanitize(entry.getString("title") ?: entry.getString("name"), 160)
+      val type = if ((entry.getString("mediaType") ?: entry.getString("type")) == "audio") "audio" else "video"
+      val mime = entry.getString("mimeType") ?: entry.getString("mime")
+      val duration = if (entry.hasKey("durationMs")) entry.getDouble("durationMs").toLong().coerceAtLeast(0L) else 0L
+      specs.add(QueueSpec(path, title, type, mime, duration))
+    }
+    return specs
+  }
+
+  private fun importQueueEntries(
+    specs: List<QueueSpec>,
+    sessionDir: File,
+  ): Pair<List<NearbyMediaItem>, List<String>> {
+    val importedList = mutableListOf<NearbyMediaItem>()
+    val skipped = mutableListOf<String>()
+    for (spec in specs) {
+      try {
+        val imported = importMedia(spec.source, spec.mimeType, sessionDir)
+        val itemType = when {
+          spec.mediaType == "audio" || imported.mimeType.startsWith("audio/") -> "audio"
+          else -> "video"
+        }
+        val title = spec.title.ifEmpty { imported.displayName }
+        importedList.add(
+          NearbyMediaItem(
+            id = UUID.randomUUID().toString(),
+            file = imported.file,
+            title = title,
+            type = itemType,
+            mimeType = imported.mimeType,
+            sizeBytes = imported.file.length(),
+            durationMs = spec.durationMs,
+          ),
+        )
+      } catch (error: Exception) {
+        val label = spec.title.ifEmpty { spec.source.substringAfterLast('/').take(40) }
+        skipped.add("$label: ${error.message ?: "unreadable file"}")
+      }
+    }
+    return importedList to skipped
+  }
+
   private fun startHostInternal(options: ReadableMap, canAdvertise: Boolean): WritableMap {
     stopHostInternal()
     val name = sanitize(options.getString("name"), 80)
     if (name.length < 1) throw IllegalArgumentException("Give the nearby room a name.")
     val hostName = sanitize(options.getString("hostName"), 60).ifEmpty { "Host" }
-    val mediaPath = options.getString("mediaPath")
-      ?: throw IllegalArgumentException("Choose a media file to host.")
+
+    val queueSpecs = parseQueueReadableArray(options.getArray("mediaQueue")).toMutableList()
+    if (queueSpecs.isEmpty()) {
+      val mediaPath = options.getString("mediaPath")
+        ?: throw IllegalArgumentException("Choose one or more media files to host.")
+      queueSpecs.add(
+        QueueSpec(
+          source = mediaPath,
+          title = sanitize(options.getString("mediaTitle"), 160),
+          mediaType = if (options.getString("mediaType") == "audio") "audio" else "video",
+          mimeType = options.getString("mimeType"),
+          durationMs = if (options.hasKey("durationMs")) options.getDouble("durationMs").toLong().coerceAtLeast(0L) else 0L,
+        ),
+      )
+    }
+
     // The legacy BLE advertisement reserves four bytes for the code. Nearby
     // codes are transport-local, so the first four characters are canonical.
     val requestedCode = options.getString("code")
@@ -400,7 +545,16 @@ promise.resolve(result)
       generateCode(4)
     }
 
-    val imported = importMedia(mediaPath, options.getString("mimeType"))
+    val rootNearbyDir = File(reactContext.filesDir, "nearby").apply { mkdirs() }
+    rootNearbyDir.listFiles()?.forEach { stale -> stale.deleteRecursively() }
+    val sessionDir = File(rootNearbyDir, UUID.randomUUID().toString()).apply { mkdirs() }
+
+    val (importedItems, skippedFiles) = importQueueEntries(queueSpecs, sessionDir)
+    if (importedItems.isEmpty()) {
+      sessionDir.deleteRecursively()
+      throw IllegalArgumentException(skippedFiles.firstOrNull() ?: "Selected media files could not be opened.")
+    }
+
     val hostId = UUID.randomUUID().toString()
     val token = randomToken()
     val session = HostSession(
@@ -409,12 +563,8 @@ promise.resolve(result)
       hostName = hostName,
       hostId = hostId,
       token = token,
-      mediaFile = imported.file,
-      mediaTitle = sanitize(options.getString("mediaTitle"), 160)
-        .ifEmpty { imported.file.name },
-      mediaType = if (options.getString("mediaType") == "audio") "audio" else "video",
-      mimeType = imported.mimeType,
-      mediaSize = imported.file.length(),
+      sessionDir = sessionDir,
+      initialItems = importedItems,
     )
 
     val localIp = localIpv4() ?: "127.0.0.1"
@@ -444,6 +594,9 @@ promise.resolve(result)
       putMap("session", jsonToMap(session.toJson()))
       putDouble("serverNow", session.serverNow().toDouble())
       putBoolean("bleAdvertising", bleAdvertising)
+      putInt("addedCount", importedItems.size)
+      putInt("skippedCount", skippedFiles.size)
+      if (skippedFiles.isNotEmpty()) putString("mediaWarning", skippedFiles.joinToString("; "))
       if (discoveryWarning != null) putString("discoveryWarning", discoveryWarning)
       putBoolean("wifiDirect", false)
       if (localIp == "127.0.0.1") {
@@ -470,7 +623,7 @@ promise.resolve(result)
       } catch (_: Exception) {
       }
       try {
-        if (active.mediaFile.exists()) active.mediaFile.delete()
+        active.sessionDir.deleteRecursively()
       } catch (_: Exception) {
       }
       emit(
@@ -796,16 +949,32 @@ promise.resolve(result)
     }
   }
 
-  private fun importMedia(source: String, providedMime: String?): ImportedMedia {
+  private fun validateLocalFileAccess(file: File) {
+    val canonical = file.canonicalFile
+    val dataRoot = reactContext.filesDir.parentFile?.canonicalPath ?: reactContext.filesDir.canonicalPath
+    val nearbyRoot = File(reactContext.filesDir, "nearby").canonicalPath
+    if (canonical.path.startsWith(dataRoot) && !canonical.path.startsWith(nearbyRoot)) {
+      throw SecurityException("Access to private application files is not permitted.")
+    }
+  }
+
+  private fun importMedia(source: String, providedMime: String?, directory: File): ImportedMedia {
     val uri = Uri.parse(source)
     val resolver = reactContext.contentResolver
     val input: InputStream = when (uri.scheme) {
       "content" -> resolver.openInputStream(uri)
       "file" -> {
         val path = uri.path ?: throw IllegalArgumentException("The selected file is unavailable.")
-        FileInputStream(File(path))
+        val file = File(path)
+        validateLocalFileAccess(file)
+        FileInputStream(file)
       }
-      else -> FileInputStream(File(source))
+      null, "" -> {
+        val file = File(source)
+        validateLocalFileAccess(file)
+        FileInputStream(file)
+      }
+      else -> throw IllegalArgumentException("Unsupported local media scheme.")
     } ?: throw IllegalArgumentException("The selected media file could not be opened.")
     val mime = providedMime?.takeIf { it.contains('/') }
       ?: resolver.getType(uri)
@@ -827,8 +996,7 @@ promise.resolve(result)
     val extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)
       ?: source.substringAfterLast('.', "").takeIf { it.length in 1..5 }
       ?: if (mime.startsWith("audio/")) "mp3" else "mp4"
-    val directory = File(reactContext.filesDir, "nearby").apply { mkdirs() }
-    directory.listFiles()?.forEach { stale -> stale.delete() }
+    directory.mkdirs()
     val target = File(
       directory,
       "media-${System.currentTimeMillis()}-${UUID.randomUUID().toString().take(8)}.$extension",
@@ -1007,6 +1175,16 @@ promise.resolve(result)
     val mimeType: String,
   )
 
+  private data class NearbyMediaItem(
+    val id: String,
+    val file: File,
+    val title: String,
+    val type: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val durationMs: Long,
+  )
+
   private data class Member(
     val id: String,
     val name: String,
@@ -1036,11 +1214,8 @@ promise.resolve(result)
     val hostName: String,
     val hostId: String,
     val token: String,
-    val mediaFile: File,
-    val mediaTitle: String,
-    val mediaType: String,
-    val mimeType: String,
-    val mediaSize: Long,
+    val sessionDir: File,
+    initialItems: List<NearbyMediaItem>,
   ) {
     val createdAt: Long = System.currentTimeMillis()
     val recoveryKey: String = randomToken()
@@ -1052,6 +1227,8 @@ promise.resolve(result)
     val messages = ArrayDeque<Message>()
     val chatTimes = mutableMapOf<String, MutableList<Long>>()
     val joinTimes = mutableMapOf<String, MutableList<Long>>()
+    val queue = initialItems.toMutableList()
+    var activeMediaIndex: Int = 0
     var playback = Playback()
     var revision: Long = 1
     var server: NearbyHttpServer? = null
@@ -1060,10 +1237,63 @@ promise.resolve(result)
 
     fun serverNow(): Long = System.currentTimeMillis()
 
+    fun activeMedia(): NearbyMediaItem? = synchronized(members) {
+      queue.getOrNull(activeMediaIndex) ?: queue.firstOrNull()
+    }
+
+    fun mediaForId(itemId: String?): NearbyMediaItem? = synchronized(members) {
+      if (itemId.isNullOrBlank()) return queue.getOrNull(activeMediaIndex) ?: queue.firstOrNull()
+      queue.firstOrNull { it.id == itemId }
+    }
+
+    fun addMediaItems(items: List<NearbyMediaItem>) {
+      synchronized(members) {
+        queue.addAll(items)
+        revision += 1
+      }
+    }
+
+    fun selectMedia(itemId: String, autoplay: Boolean): Boolean {
+      synchronized(members) {
+        val nextIndex = queue.indexOfFirst { it.id == itemId }
+        if (nextIndex < 0) return false
+        activeMediaIndex = nextIndex
+        playback.status = if (autoplay) "playing" else "paused"
+        playback.positionMs = 0
+        playback.rate = 1.0
+        playback.updatedAt = serverNow()
+        revision += 1
+        return true
+      }
+    }
+
+    fun removeMedia(itemId: String): Boolean {
+      synchronized(members) {
+        if (queue.size <= 1) return false
+        val index = queue.indexOfFirst { it.id == itemId }
+        if (index < 0) return false
+        val removed = queue.removeAt(index)
+        try {
+          if (removed.file.exists()) removed.file.delete()
+        } catch (_: Exception) {
+        }
+        if (index == activeMediaIndex) {
+          activeMediaIndex = index.coerceAtMost(queue.lastIndex)
+          playback.status = "paused"
+          playback.positionMs = 0
+          playback.updatedAt = serverNow()
+        } else if (index < activeMediaIndex) {
+          activeMediaIndex -= 1
+        }
+        revision += 1
+        return true
+      }
+    }
+
     fun memberForToken(value: String?): Member? {
       if (value.isNullOrEmpty()) return null
       synchronized(members) {
-        if (value == token) return hostMember
+        if (NearbyProtocol.constantTimeEquals(value, token)) return hostMember
         pruneGuests()
         val member = guestTokens[value]
         if (member != null) guestSeen[member.id] = serverNow()
@@ -1102,7 +1332,7 @@ promise.resolve(result)
 
     fun join(displayName: String, remoteIp: String, roomCode: String, requestId: String): Pair<String, Member> {
       synchronized(members) {
-        if (roomCode.uppercase() != code) {
+        if (!NearbyProtocol.constantTimeEquals(roomCode.uppercase(), code)) {
           throw HttpFailure(403, "Enter the four-character code shown by the host.", "NEARBY_CODE_REQUIRED")
         }
         if (!Regex("^[A-Za-z0-9_-]{16,80}$").matches(requestId)) {
@@ -1225,6 +1455,7 @@ promise.resolve(result)
 
     fun toJson(): JSONObject {
       synchronized(members) {
+        val current = queue.getOrNull(activeMediaIndex) ?: queue.firstOrNull()
         val root = JSONObject()
         root.put("code", code)
         root.put("name", name)
@@ -1232,14 +1463,37 @@ promise.resolve(result)
         root.put("hostName", hostName)
         root.put("createdAt", createdAt)
         root.put("revision", revision)
+        root.put("activeMediaIndex", activeMediaIndex)
         root.put(
           "media",
           JSONObject().apply {
-            put("title", mediaTitle)
-            put("type", mediaType)
-            put("mimeType", mimeType)
-            put("sizeBytes", mediaSize)
-            put("url", "/vibesync/media")
+            if (current != null) {
+              put("id", current.id)
+              put("title", current.title)
+              put("type", current.type)
+              put("mimeType", current.mimeType)
+              put("sizeBytes", current.sizeBytes)
+              put("durationMs", current.durationMs)
+              put("url", "/vibesync/media?id=${current.id}")
+            }
+          },
+        )
+        root.put(
+          "queue",
+          JSONArray().apply {
+            queue.forEach { item ->
+              put(
+                JSONObject().apply {
+                  put("id", item.id)
+                  put("title", item.title)
+                  put("type", item.type)
+                  put("mimeType", item.mimeType)
+                  put("sizeBytes", item.sizeBytes)
+                  put("durationMs", item.durationMs)
+                  put("url", "/vibesync/media?id=${item.id}")
+                },
+              )
+            }
           },
         )
         root.put(
@@ -1473,7 +1727,10 @@ promise.resolve(result)
       val member = requireMember(request)
         ?: throw HttpFailure(401, "Join this nearby room first.", "NEARBY_AUTH_REQUIRED")
       if (member.id.isBlank()) throw HttpFailure(401, "Join this nearby room first.", "NEARBY_AUTH_REQUIRED")
-      val file = session.mediaFile
+      val requestedId = request.parameters["id"]?.firstOrNull()
+      val item = session.mediaForId(requestedId)
+        ?: throw HttpFailure(404, "The host's media track is unavailable.", "MEDIA_NOT_FOUND")
+      val file = item.file
       if (!file.exists() || file.length() <= 0) {
         throw HttpFailure(404, "The host's media is unavailable.", "MEDIA_NOT_FOUND")
       }
@@ -1492,7 +1749,7 @@ promise.resolve(result)
       val length = end - start + 1
       if (request.method == Method.HEAD) {
         val status = if (partial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
-        val response = newFixedLengthResponse(status, session.mimeType, java.io.ByteArrayInputStream(byteArrayOf()), length)
+        val response = newFixedLengthResponse(status, item.mimeType, java.io.ByteArrayInputStream(byteArrayOf()), length)
         response.addHeader("Content-Length", length.toString())
         if (partial) response.addHeader("Content-Range", "bytes $start-$end/$size")
         response.addHeader("Accept-Ranges", "bytes")
@@ -1509,7 +1766,7 @@ promise.resolve(result)
         }
       }
       val status = if (partial) Response.Status.PARTIAL_CONTENT else Response.Status.OK
-      val response = newFixedLengthResponse(status, session.mimeType, stream, length)
+      val response = newFixedLengthResponse(status, item.mimeType, stream, length)
       response.addHeader("Accept-Ranges", "bytes")
       response.addHeader("Cache-Control", "no-store")
       response.addHeader("X-Content-Type-Options", "nosniff")

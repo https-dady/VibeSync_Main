@@ -2,19 +2,17 @@
 
 const dns = require('node:dns');
 
-// Configure DNS immediately, before MongoDB imports and connection.
-const DEFAULT_DNS_SERVERS = ['1.1.1.1', '8.8.8.8'];
-
-const dnsServers = process.env.MONGODB_DNS_SERVERS
+// Only override OS DNS resolution when MONGODB_DNS_SERVERS is explicitly configured.
+const configuredDnsServers = process.env.MONGODB_DNS_SERVERS
   ? process.env.MONGODB_DNS_SERVERS
       .split(',')
       .map(server => server.trim())
       .filter(Boolean)
-  : DEFAULT_DNS_SERVERS;
+  : [];
 
-dns.setServers(dnsServers);
-
-console.log('[DNS]', dns.getServers());
+if (configuredDnsServers.length > 0) {
+  dns.setServers(configuredDnsServers);
+}
 
 const mongoose = require('mongoose');
 const config = require('./env');

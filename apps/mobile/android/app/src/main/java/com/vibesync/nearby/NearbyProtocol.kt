@@ -11,6 +11,14 @@ internal object NearbyProtocol {
     return mac.doFinal(challenge.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it.toInt() and 0xff) }
   }
 
+  fun constantTimeEquals(a: String?, b: String?): Boolean {
+    if (a == null || b == null) return false
+    return java.security.MessageDigest.isEqual(
+      a.toByteArray(Charsets.UTF_8),
+      b.toByteArray(Charsets.UTF_8),
+    )
+  }
+
   data class ByteRange(val start: Long, val end: Long)
 
   fun parseRange(header: String, size: Long): ByteRange? {

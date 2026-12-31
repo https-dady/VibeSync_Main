@@ -7,11 +7,12 @@ import Icon from './Icon';
 
 export default function Sheet({ visible, onClose, title, children, style }) {
   const insets = useSafeAreaInsets();
+  if (!visible) return null;
   return (
     <Modal
       visible={visible}
       transparent
-      animationType="slide"
+      animationType="fade"
       statusBarTranslucent
       onRequestClose={onClose}
     >

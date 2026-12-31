@@ -49,7 +49,7 @@ function Stepper({ value, onChange, min = 2, max = 50 }) {
 }
 
 export default function CreateRoomScreen({ navigation }) {
-  const { enterCreatedRoom } = useRoom();
+  const { enterCreatedRoom, primeRoom } = useRoom();
   const { showToast } = useToast();
   const [form, setForm] = useState({
     name: '',
@@ -110,8 +110,9 @@ export default function CreateRoomScreen({ navigation }) {
         return;
       }
       const created = await roomsApi.create(payload);
-      await enterCreatedRoom(created);
+      primeRoom(created.room, created.membership);
       navigation.replace('Room', { roomCode: created.room.roomId });
+      enterCreatedRoom(created).catch(() => {});
     } catch (caught) {
       const normalized = apiError(caught);
       setError(normalized.message);

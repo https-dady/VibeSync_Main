@@ -26,6 +26,7 @@ const playbackSchema = roomEventSchema.extend({
   rate: z.number().min(0.25).max(3).optional(),
   expectedSequence: z.number().int().nonnegative().optional(),
   startAtServerMs: z.number().finite().optional(),
+  autoplay: z.boolean().optional(),
 });
 
 const heartbeatSchema = roomEventSchema.extend({

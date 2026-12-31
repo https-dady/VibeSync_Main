@@ -101,7 +101,9 @@ export function nearbyMediaUrl(baseUrl, session) {
   if (!baseUrl) return null;
   const origin = normalizeNearbyAddress(baseUrl);
   // Never attach a room bearer token to a URL supplied by another website.
-  if (source !== '/vibesync/media') return null;
+  if (source !== '/vibesync/media' && !/^\/vibesync\/media\?id=[A-Za-z0-9-]+$/.test(source)) {
+    return null;
+  }
   return `${origin}${source}`;
 }
 
@@ -149,6 +151,24 @@ export async function getHostSession() {
 export async function updatePlayback(playback) {
   const module = requireNative();
   return module.updatePlayback(playback);
+}
+
+export async function addMediaItems(items) {
+  const module = requireNative();
+  if (!module.addMediaItems) throw new Error('Update the Android build to add tracks to an active nearby queue.');
+  return module.addMediaItems(items);
+}
+
+export async function selectMediaItem(itemId, options = {}) {
+  const module = requireNative();
+  if (!module.selectMediaItem) throw new Error('Update the Android build to switch tracks in an active nearby queue.');
+  return module.selectMediaItem(itemId, options);
+}
+
+export async function removeMediaItem(itemId) {
+  const module = requireNative();
+  if (!module.removeMediaItem) throw new Error('Update the Android build to remove tracks from an active nearby queue.');
+  return module.removeMediaItem(itemId);
 }
 
 export async function sendHostMessage(body) {

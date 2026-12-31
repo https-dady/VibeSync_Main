@@ -2,14 +2,14 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
+  NativeModules,
   Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   View,
 } from 'react-native';
-import Slider from '@react-native-community/slider';
-import { pick, types, isErrorWithCode, errorCodes } from '@react-native-documents/picker';
 import { colors, radius, spacing } from '../theme';
 import Screen from '../components/Screen';
 import AppText from '../components/AppText';
@@ -20,6 +20,9 @@ import Icon, { Waveform } from '../components/Icon';
 import Input from '../components/Input';
 import ListRow from '../components/ListRow';
 import Logo from '../components/Logo';
+import PlaybackScrubber from '../components/PlaybackScrubber';
+import LocalMediaBrowser from '../components/LocalMediaBrowser';
+import ThirdPartySourcePicker from '../components/ThirdPartySourcePicker';
 import Sheet from '../components/Sheet';
 import SyncIndicator from '../components/SyncIndicator';
 import { useToast } from '../components/Toast';
@@ -27,16 +30,11 @@ import { useRoom } from '../context/RoomContext';
 import { useSocket } from '../context/SocketContext';
 import SyncedMediaPlayer from '../media/SyncedMediaPlayer';
 import { expectedPosition } from '../sync/PlaybackSync';
-import { formatDuration, readableFileName } from '../utils/format';
+import { formatDuration } from '../utils/format';
 import { apiError } from '../api/client';
 import useReducedMotion from '../hooks/useReducedMotion';
 import { useAuth } from '../context/AuthContext';
-
-const DRM_OPTIONS = [
-  { value: '', label: 'None' },
-  { value: 'widevine', label: 'Widevine' },
-  { value: 'fairplay', label: 'FairPlay' },
-];
+import { logDiag, startTiming } from '../utils/diagnostics';
 
 function RoundControl({ icon, label, onPress, active, disabled, size = 50, iconSize = 21 }) {
   return (
@@ -61,10 +59,6 @@ function RoundControl({ icon, label, onPress, active, disabled, size = 50, iconS
       />
     </Pressable>
   );
-}
-
-function formatClock(ms) {
-  return formatDuration(ms);
 }
 
 export default function RoomScreen({ navigation, route }) {
@@ -99,9 +93,10 @@ export default function RoomScreen({ navigation, route }) {
     reportHostPosition,
     requestSync,
     addUrlMedia,
-    uploadMedia,
+    uploadMultipleMedia,
     removeMedia,
     selectMedia,
+    stepQueue,
     requestSpeak,
     enableMic,
     disableMic,
@@ -114,29 +109,21 @@ export default function RoomScreen({ navigation, route }) {
 
   const routeCode = String(route.params?.roomCode || '').toUpperCase();
   const [localError, setLocalError] = useState('');
-  const [positionMs, setPositionMs] = useState(0);
-  const [durationMs, setDurationMs] = useState(0);
-  const [sliding, setSliding] = useState(false);
-  const [slideValue, setSlideValue] = useState(0);
   const [sheet, setSheet] = useState(null);
   const [requesting, setRequesting] = useState(false);
   const [speakNote, setSpeakNote] = useState('');
   const [queueTab, setQueueTab] = useState('library');
-  const [urlForm, setUrlForm] = useState({
-    title: '',
-    artist: '',
-    type: room?.mediaType || 'video',
-    url: '',
-    provider: '',
-    drmScheme: '',
-    drmLicenseUrl: '',
-    drmCertificateUrl: '',
-    drmContentId: '',
-  });
   const [addingUrl, setAddingUrl] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadStatus, setUploadStatus] = useState('');
   const [ending, setEnding] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const isFullscreenRef = useRef(false);
   const playerRef = useRef(null);
+  const scrubberRef = useRef(null);
+  const durationRef = useRef(0);
+  const clockOffsetRef = useRef(clock.offsetMs || 0);
+  clockOffsetRef.current = clock.offsetMs || 0;
   const allowExit = useRef(false);
   const lastSequence = useRef(null);
   const enteredCode = useRef(null);
@@ -145,7 +132,6 @@ export default function RoomScreen({ navigation, route }) {
     playback?.media || media.find((item) => String(item.id) === String(playback?.mediaId));
   const isPlaying = playback?.status === 'playing';
   const roomEnded = room?.status === 'ended' || (playback?.status === 'ended' && !joined);
-  const totalDurationMs = durationMs || playback?.durationMs || currentMedia?.durationMs || 0;
 
   useEffect(() => {
     if (joined && room && (!routeCode || room.roomId === routeCode)) return;
@@ -199,23 +185,58 @@ export default function RoomScreen({ navigation, route }) {
   }, [membership?.permissions?.micRequested]);
 
   useEffect(() => {
+    const nextDur = playback?.durationMs || currentMedia?.durationMs || 0;
+    if (nextDur > 0) {
+      durationRef.current = nextDur;
+      scrubberRef.current?.setDuration(nextDur);
+    }
     if (!lastSequence.current || lastSequence.current !== playback?.sequence) {
       lastSequence.current = playback?.sequence;
-      if (playback && !sliding) {
-        const target = expectedPosition(playback, Date.now() + (clock.offsetMs || 0));
-        if (Number.isFinite(target)) setPositionMs(target);
+      if (playback) {
+        const target = expectedPosition(playback, Date.now() + clockOffsetRef.current);
+        if (Number.isFinite(target)) scrubberRef.current?.setPosition(target);
       }
     }
-  }, [playback, clock.offsetMs, sliding]);
+  }, [playback, currentMedia?.durationMs]);
 
-  const doLeave = useCallback(async () => {
+  const toggleFullscreen = useCallback((nextValue) => {
+    setIsFullscreen((prev) => {
+      const target = typeof nextValue === 'boolean' ? nextValue : !prev;
+      if (target === prev) return prev;
+      isFullscreenRef.current = target;
+      logDiag('ui', target ? 'enterFullscreen' : 'exitFullscreen');
+      if (Platform.OS === 'android') {
+        NativeModules.VibeSyncMedia?.setFullscreenMode?.(target).catch(() => {});
+      }
+      return target;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!isFullscreen) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      toggleFullscreen(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [isFullscreen, toggleFullscreen]);
+
+  useEffect(
+    () => () => {
+      if (Platform.OS === 'android') {
+        NativeModules.VibeSyncMedia?.setFullscreenMode?.(false).catch(() => {});
+      }
+    },
+    [],
+  );
+
+  const doLeave = useCallback(() => {
+    const endTiming = startTiming('ui', 'leaveRoom');
     allowExit.current = true;
-    try {
-      await leaveRoom();
-    } finally {
-      navigation.popToTop();
-    }
-  }, [leaveRoom, navigation]);
+    if (isFullscreen) toggleFullscreen(false);
+    navigation.popToTop();
+    leaveRoom().catch(() => {}).finally(() => endTiming());
+  }, [isFullscreen, leaveRoom, navigation, toggleFullscreen]);
 
   const doEnd = useCallback(async () => {
     setEnding(true);
@@ -232,6 +253,11 @@ export default function RoomScreen({ navigation, route }) {
 
   useEffect(() => {
     const unsubscribe = navigation.addListener('beforeRemove', (event) => {
+      if (isFullscreenRef.current) {
+        event.preventDefault();
+        toggleFullscreen(false);
+        return;
+      }
       if (allowExit.current || !joined) return;
       event.preventDefault();
       if (isHost) {
@@ -267,7 +293,7 @@ export default function RoomScreen({ navigation, route }) {
       }
     });
     return unsubscribe;
-  }, [doEnd, doLeave, isHost, joined, navigation]);
+  }, [doEnd, doLeave, isHost, joined, navigation, toggleFullscreen]);
 
   const runCommand = useCallback(
     async (action, extras = {}) => {
@@ -280,16 +306,36 @@ export default function RoomScreen({ navigation, route }) {
     [hostCommand, showToast],
   );
 
+  const serverNowStable = useCallback(
+    () => Date.now() + (clockOffsetRef.current || 0),
+    [],
+  );
+
+  const handlePlayerPosition = useCallback((seconds) => {
+    scrubberRef.current?.setPosition(seconds * 1000);
+  }, []);
+
+  const handlePlayerDuration = useCallback((ms) => {
+    durationRef.current = ms;
+    scrubberRef.current?.setDuration(ms);
+  }, []);
+
   const togglePlayback = () => {
+    const endTap = startTiming('ui', 'tapPlayPause');
     if (!isHost) {
       showToast('Only the host controls playback', 'default');
+      endTap({ blocked: true });
       return;
     }
     if (!currentMedia) {
       setSheet('queue');
+      endTap({ openedQueue: true });
       return;
     }
-    const actual = playerRef.current?.getPositionMs() ?? positionMs;
+    const actual =
+      playerRef.current?.getPositionMs() ??
+      scrubberRef.current?.getPositionMs() ??
+      0;
     if (isPlaying) {
       runCommand('pause', { positionMs: actual });
     } else {
@@ -297,26 +343,33 @@ export default function RoomScreen({ navigation, route }) {
       if (restart) playerRef.current?.seekTo(0, 0);
       runCommand('play', { positionMs: restart ? 0 : actual });
     }
+    endTap({ action: isPlaying ? 'pause' : 'play' });
   };
 
   const seekBy = (deltaMs) => {
     if (!isHost) return;
-    const target = Math.max(0, Math.min(totalDurationMs || Number.MAX_SAFE_INTEGER, positionMs + deltaMs));
+    const current =
+      playerRef.current?.getPositionMs() ??
+      scrubberRef.current?.getPositionMs() ??
+      0;
+    const maxMs = durationRef.current || playback?.durationMs || currentMedia?.durationMs || Number.MAX_SAFE_INTEGER;
+    const target = Math.max(0, Math.min(maxMs, current + deltaMs));
     playerRef.current?.seekTo(target, 0);
-    setPositionMs(target);
+    scrubberRef.current?.setPosition(target);
     runCommand('seek', { positionMs: target });
   };
 
-  const onSliderComplete = (value) => {
-    setSliding(false);
-    setPositionMs(value);
-    if (!isHost) {
-      showToast('Only the host can seek', 'default');
-      return;
-    }
-    playerRef.current?.seekTo(value, 0);
-    runCommand('seek', { positionMs: Math.round(value) });
-  };
+  const onSliderComplete = useCallback(
+    (value) => {
+      if (!isHost) {
+        showToast('Only the host can seek', 'default');
+        return;
+      }
+      playerRef.current?.seekTo(value, 0);
+      runCommand('seek', { positionMs: Math.round(value) });
+    },
+    [isHost, runCommand, showToast],
+  );
 
   const toggleMic = async () => {
     try {
@@ -347,75 +400,69 @@ export default function RoomScreen({ navigation, route }) {
     }
   };
 
-  const pickMedia = async () => {
+  const handleConfirmLocalFiles = async (selectedFiles) => {
+    if (!selectedFiles?.length) return;
+    setUploading(true);
+    setUploadStatus(`Uploading 1 / ${selectedFiles.length}…`);
     try {
-      const [file] = await pick({
-        type: [types.audio, types.video],
-        mode: 'import',
-        allowMultiSelection: false,
-      });
-      if (!file?.uri) return;
-      const mime = file.type || (room?.mediaType === 'audio' ? 'audio/mpeg' : 'video/mp4');
-      const fileType = mime.startsWith('audio') ? 'audio' : mime.startsWith('video') ? 'video' : room?.mediaType || 'video';
-      setUploading(true);
-      const uploaded = await uploadMedia(
-        { uri: file.uri, name: file.name || 'media', type: mime },
-        {
-          title: readableFileName(file.name || 'Room media') || 'Room media',
-          mediaType: fileType,
+      const { uploaded, failed } = await uploadMultipleMedia(selectedFiles, {
+        selectFirst: true,
+        onProgress: ({ current, total, title }) => {
+          setUploadStatus(`Uploading ${current} / ${total}: ${title}`);
         },
-      );
-      await selectMedia(uploaded.id);
-      showToast('Media added and selected', 'success');
-      setQueueTab('library');
+      });
+      if (uploaded.length > 0 && failed.length === 0) {
+        showToast(
+          uploaded.length === 1
+            ? '1 media file added to queue'
+            : `${uploaded.length} media files added to queue`,
+          'success',
+        );
+        setQueueTab('library');
+      } else if (uploaded.length > 0) {
+        showToast(
+          `Added ${uploaded.length} file(s); ${failed.length} failed`,
+          'default',
+        );
+        setQueueTab('library');
+      } else {
+        const firstErr = failed[0]?.error;
+        showToast(apiError(firstErr).message || firstErr?.message || 'Upload failed', 'error');
+      }
     } catch (caught) {
-      if (isErrorWithCode(caught) && caught.code === errorCodes.OPERATION_CANCELED) return;
       showToast(apiError(caught).message || caught.message || 'Upload failed', 'error');
     } finally {
       setUploading(false);
+      setUploadStatus('');
     }
   };
 
-  const submitUrl = async () => {
-    if (!/^https?:\/\/\S+/i.test(urlForm.url.trim())) {
-      showToast('Enter a valid https media URL', 'error');
-      return;
-    }
-    if (!urlForm.title.trim()) {
-      showToast('Give this media a title', 'error');
-      return;
-    }
+  const handleThirdPartySubmit = async (payload) => {
     setAddingUrl(true);
     try {
-      const item = await addUrlMedia({
-        title: urlForm.title.trim(),
-        artist: urlForm.artist.trim(),
-        type: urlForm.type,
-        url: urlForm.url.trim(),
-        provider: urlForm.provider.trim(),
-        drmScheme: urlForm.drmScheme,
-        drmLicenseUrl: urlForm.drmLicenseUrl.trim(),
-        drmCertificateUrl: urlForm.drmCertificateUrl.trim(),
-        drmContentId: urlForm.drmContentId.trim(),
-      });
+      const item = await addUrlMedia(payload);
       await selectMedia(item.id);
-      setUrlForm({
-        title: '',
-        artist: '',
-        type: room?.mediaType || 'video',
-        url: '',
-        provider: '',
-        drmScheme: '',
-        drmLicenseUrl: '',
-        drmCertificateUrl: '',
-        drmContentId: '',
-      });
       setQueueTab('library');
-      showToast('Media added and selected', 'success');
+      setSheet(null);
+      showToast(
+        item.playbackCapabilities?.synchronizedPlayback === false
+          ? `${item.title} shared as companion link`
+          : `${item.title} added and selected`,
+        'success',
+      );
     } catch (caught) {
       showToast(apiError(caught).message, 'error');
     } finally {
       setAddingUrl(false);
+    }
+  };
+
+  const handleStepQueue = async (direction) => {
+    if (!isHost || media.length < 2) return;
+    try {
+      await stepQueue(direction, isPlaying);
+    } catch (caught) {
+      showToast(apiError(caught).message, 'error');
     }
   };
 
@@ -507,86 +554,109 @@ export default function RoomScreen({ navigation, route }) {
 
   const offline = !connected;
   return (
-    <Screen scroll contentContainerStyle={styles.content}>
-      <View style={styles.topBar}>
-        <Pressable
-          onPress={() => navigation.goBack()}
-          style={styles.iconButton}
-          accessibilityLabel="Leave room"
-          accessibilityRole="button"
-        >
-          <Icon name="arrowLeft" size={20} />
-        </Pressable>
-        <View style={styles.titleBlock}>
-          <AppText variant="label" weight="800" numberOfLines={1}>
-            {room.name}
-          </AppText>
-          <View style={styles.subline}>
-            <AppText variant="micro" color={colors.orange} style={styles.roomCode}>
-              {room.roomId}
-            </AppText>
-            <AppText variant="micro" color={colors.textFaint}>
-              ·
-            </AppText>
-            <SyncIndicator
-              state={offline ? 'offline' : connectionState === 'connected' ? 'synced' : 'syncing'}
-              compact
-            />
-          </View>
-        </View>
-        <Pressable
-          onPress={() => navigation.navigate('ShareRoom', { roomCode: room.roomId })}
-          style={styles.iconButton}
-          accessibilityLabel="Share room"
-          accessibilityRole="button"
-        >
-          <Icon name="share" size={18} />
-        </Pressable>
-        <Pressable
-          onPress={() => setSheet('actions')}
-          style={styles.iconButton}
-          accessibilityLabel="Room actions"
-          accessibilityRole="button"
-        >
-          <Icon name="more" size={19} />
-        </Pressable>
+    <Screen
+      scroll={false}
+      edges={isFullscreen ? [] : ['top', 'bottom']}
+      fullBleed={isFullscreen}
+      contentContainerStyle={styles.screenRoot}
+    >
+      {/* Slot 0: Fixed Top Bar (collapsed in fullscreen without shifting player tree index) */}
+      <View style={isFullscreen ? styles.collapsedSlot : styles.topBar}>
+        {!isFullscreen ? (
+          <>
+            <Pressable
+              onPress={() => navigation.goBack()}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressedControl]}
+              accessibilityLabel="Leave room"
+              accessibilityRole="button"
+              hitSlop={6}
+            >
+              <Icon name="arrowLeft" size={20} />
+            </Pressable>
+            <View style={styles.titleBlock}>
+              <AppText variant="label" weight="800" numberOfLines={1}>
+                {room.name}
+              </AppText>
+              <View style={styles.subline}>
+                <AppText variant="micro" color={colors.orange} style={styles.roomCode}>
+                  {room.roomId}
+                </AppText>
+                <AppText variant="micro" color={colors.textFaint}>
+                  ·
+                </AppText>
+                <SyncIndicator
+                  state={offline ? 'offline' : connectionState === 'connected' ? 'synced' : 'syncing'}
+                  compact
+                />
+                <AppText variant="micro" color={colors.textFaint}>
+                  ·
+                </AppText>
+                <AppText variant="micro" color={colors.textMuted}>
+                  {clock.quality === 'unknown' ? 'SYNCING' : `CLOCK ${clock.quality.toUpperCase()}`}
+                </AppText>
+              </View>
+            </View>
+            <Pressable
+              onPress={() => navigation.navigate('ShareRoom', { roomCode: room.roomId })}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressedControl]}
+              accessibilityLabel="Share room"
+              accessibilityRole="button"
+              hitSlop={6}
+            >
+              <Icon name="share" size={18} />
+            </Pressable>
+            <Pressable
+              onPress={() => setSheet('actions')}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressedControl]}
+              accessibilityLabel="Room actions"
+              accessibilityRole="button"
+              hitSlop={6}
+            >
+              <Icon name="more" size={19} />
+            </Pressable>
+          </>
+        ) : null}
       </View>
 
-      {offline ? (
-        <View style={styles.offlineBanner}>
-          <Icon name="wifiOff" size={16} color={colors.orange} />
-          <AppText variant="caption" color={colors.textMuted} style={{ flex: 1 }}>
-            Live connection paused. Playback continues with the last synced state while we
-            reconnect.
-          </AppText>
-          <Pressable onPress={requestSync} hitSlop={8}>
-            <AppText variant="micro" color={colors.orange}>
-              RESYNC
-            </AppText>
-          </Pressable>
-        </View>
-      ) : null}
+      {/* Slot 1: Offline notice banner */}
+      <View style={isFullscreen ? styles.collapsedSlot : undefined}>
+        {!isFullscreen && offline ? (
+          <View style={styles.offlineBannerWrap}>
+            <View style={styles.offlineBanner}>
+              <Icon name="wifiOff" size={16} color={colors.orange} />
+              <AppText variant="caption" color={colors.textMuted} style={{ flex: 1 }}>
+                Live connection paused. Playback continues with the last synced state while we
+                reconnect.
+              </AppText>
+              <Pressable onPress={requestSync} hitSlop={8}>
+                <AppText variant="micro" color={colors.orange}>
+                  RESYNC
+                </AppText>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+      </View>
 
-      <Pressable
-        onStartShouldSetResponder={() => false}
-        style={styles.playerWrap}
-      >
+      {/* Slot 2: Single persistent media player (never remounted on fullscreen transition) */}
+      <View style={isFullscreen ? styles.playerWrapFullscreen : styles.playerWrap}>
         <SyncedMediaPlayer
           connectionState={connectionState}
           ref={playerRef}
           playback={playback}
           media={currentMedia}
           isHost={isHost}
-          serverNow={() => Date.now() + (clock.offsetMs || 0)}
+          serverNow={serverNowStable}
           onCommand={runCommand}
           reportPosition={reportHostPosition}
-          onPosition={(seconds) => {
-            if (!sliding) setPositionMs(seconds * 1000);
-          }}
-          onDuration={(ms) => setDurationMs(ms)}
+          onPosition={handlePlayerPosition}
+          onDuration={handlePlayerDuration}
+          fullscreen={isFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          onGuestControlBlocked={(msg) => showToast(msg, 'default')}
           reduceMotion={reduceMotion}
         />
-        {currentMedia ? (
+        {!isFullscreen && currentMedia && currentMedia.type !== 'video' ? (
           <View style={styles.playerBadges} pointerEvents="none">
             <View style={styles.liveBadge}>
               <View style={[styles.liveDot, !isPlaying && styles.liveDotPaused]} />
@@ -601,17 +671,15 @@ export default function RoomScreen({ navigation, route }) {
             </View>
           </View>
         ) : null}
-        {currentMedia?.type === 'video' ? (
-          <Pressable
-            onPress={() => playerRef.current?.enterFullscreen?.()}
-            style={styles.fullscreenButton}
-            accessibilityRole="button"
-            accessibilityLabel="Play video fullscreen"
-          >
-            <Icon name="maximize" size={16} color={colors.offWhite} />
-          </Pressable>
-        ) : null}
-      </Pressable>
+      </View>
+
+      {/* Slot 3: Scrollable room body (hidden without unmounting in fullscreen) */}
+      <ScrollView
+        style={isFullscreen ? styles.collapsedScroll : styles.bodyScroll}
+        contentContainerStyle={styles.content}
+        showsVerticalScrollIndicator={false}
+        keyboardShouldPersistTaps="handled"
+      >
 
       <View style={styles.nowPlaying}>
         <View style={{ flex: 1 }}>
@@ -629,9 +697,10 @@ export default function RoomScreen({ navigation, route }) {
         </View>
         <Pressable
           onPress={() => setSheet('queue')}
-          style={styles.queueButton}
+          style={({ pressed }) => [styles.queueButton, pressed && styles.pressedControl]}
           accessibilityRole="button"
           accessibilityLabel="Open room queue"
+          hitSlop={6}
         >
           <Icon name="music" size={16} color={colors.yellow} />
           <AppText variant="micro" color={colors.textMuted}>
@@ -640,35 +709,56 @@ export default function RoomScreen({ navigation, route }) {
         </Pressable>
       </View>
 
-      <View style={styles.progressWrap}>
-        <Slider
-          style={styles.slider}
-          minimumValue={0}
-          maximumValue={Math.max(totalDurationMs, 1)}
-          value={sliding ? slideValue : Math.min(positionMs, Math.max(totalDurationMs, 1))}
-          disabled={!isHost || !currentMedia}
-          minimumTrackTintColor={colors.orange}
-          maximumTrackTintColor={colors.borderStrong}
-          thumbTintColor={isHost ? colors.yellow : colors.textFaint}
-          onSlidingStart={() => {
-            setSliding(true);
-            setSlideValue(positionMs);
-          }}
-          onValueChange={setSlideValue}
-          onSlidingComplete={onSliderComplete}
-          accessibilityLabel="Playback position"
-        />
-        <View style={styles.timeRow}>
-          <AppText variant="micro" color={colors.textMuted}>
-            {formatClock(sliding ? slideValue : positionMs)}
-          </AppText>
-          <AppText variant="micro" color={colors.textFaint}>
-            {formatClock(totalDurationMs)}
-          </AppText>
+      <PlaybackScrubber
+        ref={scrubberRef}
+        initialDurationMs={playback?.durationMs || currentMedia?.durationMs || 0}
+        disabled={!isHost || !currentMedia}
+        isHost={isHost}
+        onSeekCommit={onSliderComplete}
+      />
+
+      {isHost && !currentMedia ? (
+        <View style={styles.streamModeRow}>
+          <Pressable
+            onPress={() => {
+              setQueueTab('local');
+              setSheet('queue');
+            }}
+            style={styles.streamModeBtn}
+            accessibilityRole="button"
+          >
+            <Icon name="music" size={16} color={colors.orange} />
+            <AppText variant="caption" weight="800" color={colors.offWhite}>
+              Stream from Local
+            </AppText>
+          </Pressable>
+          <Pressable
+            onPress={() => {
+              setQueueTab('thirdParty');
+              setSheet('queue');
+            }}
+            style={styles.streamModeBtn}
+            accessibilityRole="button"
+          >
+            <Icon name="link" size={16} color={colors.yellow} />
+            <AppText variant="caption" weight="800" color={colors.offWhite}>
+              Third-Party Source
+            </AppText>
+          </Pressable>
         </View>
-      </View>
+      ) : null}
 
       <View style={styles.controls}>
+        {media.length > 1 ? (
+          <RoundControl
+            icon="arrowLeft"
+            label="Previous track"
+            size={38}
+            iconSize={16}
+            onPress={() => handleStepQueue(-1)}
+            disabled={!isHost}
+          />
+        ) : null}
         <RoundControl
           icon="skipBack"
           label="Back 10 seconds"
@@ -702,17 +792,27 @@ export default function RoomScreen({ navigation, route }) {
           onPress={() => seekBy(10000)}
           disabled={!isHost || !currentMedia}
         />
+        {media.length > 1 ? (
+          <RoundControl
+            icon="arrowRight"
+            label="Next track"
+            size={38}
+            iconSize={16}
+            onPress={() => handleStepQueue(1)}
+            disabled={!isHost}
+          />
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="Playback speed"
           disabled={!isHost}
           onPress={() => {
-            const rates = [0.75, 1, 1.25, 1.5];
+            const rates = [0.5, 0.75, 1, 1.25, 1.5, 2];
             const index = rates.indexOf(playback?.rate || 1);
             const next = rates[(index + 1) % rates.length];
             runCommand('setRate', { rate: next });
           }}
-          style={styles.rateButton}
+          style={({ pressed }) => [styles.rateButton, pressed && styles.pressedControl]}
         >
           <AppText variant="caption" weight="800" color={isHost ? colors.offWhite : colors.textMuted}>
             {playback?.rate && playback.rate !== 1 ? `${playback.rate}×` : '1×'}
@@ -753,7 +853,7 @@ export default function RoomScreen({ navigation, route }) {
         {canSpeak ? (
           <Pressable
             onPress={toggleMic}
-            style={[styles.micButton, micEnabled && styles.micButtonActive]}
+            style={({ pressed }) => [styles.micButton, micEnabled && styles.micButtonActive, pressed && styles.pressedControl]}
             accessibilityRole="button"
             accessibilityLabel={micEnabled ? 'Mute microphone' : 'Unmute microphone'}
           >
@@ -778,22 +878,30 @@ export default function RoomScreen({ navigation, route }) {
       </View>
 
       <View style={styles.quickActions}>
-        <Pressable style={styles.quick} accessibilityRole="button" accessibilityLabel="Choose voice audio output" onPress={async () => {
+        <Pressable style={({ pressed }) => [styles.quick, pressed && styles.pressedControl]} accessibilityRole="button" accessibilityLabel="Choose voice audio output" onPress={async () => {
+          const endAudioOut = startTiming('ui', 'audioOutputs');
           try {
-            const outputs = await audioOutputs();
+            const outputs = await Promise.race([
+              audioOutputs(),
+              new Promise((resolve) => setTimeout(() => resolve([]), 500)),
+            ]);
+            endAudioOut({ count: outputs.length });
             if (!outputs.length) { showToast('Join voice before selecting an output.', 'default'); return; }
             Alert.alert('Voice audio output', 'Choose an available output. Bluetooth and wired routing depend on the device.', [
               ...(Platform.OS === 'ios' ? [{ text: 'System audio routes', onPress: () => showAudioRoutePicker().catch((caught) => showToast(caught.message, 'error')) }] : []),
               ...outputs.map((output) => ({ text: output.replace(/_/g, ' '), onPress: () => selectAudioOutput(output).catch((caught) => showToast(caught.message, 'error')) })),
               { text: 'Cancel', style: 'cancel' },
             ]);
-          } catch (caught) { showToast(caught.message, 'error'); }
+          } catch (caught) {
+            endAudioOut({ error: true });
+            showToast(caught.message, 'error');
+          }
         }}>
           <View style={styles.quickIcon}><Icon name="headphones" size={19} color={colors.orange} /></View>
           <AppText variant="caption">Audio output</AppText>
         </Pressable>
         <Pressable
-          style={styles.quick}
+          style={({ pressed }) => [styles.quick, pressed && styles.pressedControl]}
           onPress={() => setSheet('queue')}
           accessibilityRole="button"
         >
@@ -998,8 +1106,10 @@ export default function RoomScreen({ navigation, route }) {
           />
         </View>
       ) : null}
+      </ScrollView>
 
       <Sheet visible={sheet === 'actions'} onClose={() => setSheet(null)} title="Room actions">
+        {sheet === 'actions' ? (
         <View style={styles.actionSheet}>
           <ListRow
             icon="qr"
@@ -1070,9 +1180,12 @@ export default function RoomScreen({ navigation, route }) {
             }}
           />
         </View>
+        ) : null}
       </Sheet>
 
       <Sheet visible={sheet === 'speak'} onClose={() => setSheet(null)} title="Request the mic">
+        {sheet === 'speak' ? (
+        <>
         <AppText variant="body" color={colors.textMuted}>
           The host decides who can speak. Add a short note so they know why you're asking.
         </AppText>
@@ -1091,40 +1204,60 @@ export default function RoomScreen({ navigation, route }) {
           onPress={submitSpeakRequest}
           style={{ marginTop: spacing.md, marginBottom: spacing.md }}
         />
+        </>
+        ) : null}
       </Sheet>
 
-      <Sheet visible={sheet === 'queue'} onClose={() => setSheet(null)} title="Room queue">
+      <Sheet visible={sheet === 'queue'} onClose={() => setSheet(null)} title="Room streaming & queue">
+        {sheet === 'queue' ? (
+        <>
         <View style={styles.queueTabs}>
-          <Pressable
-            onPress={() => setQueueTab('library')}
-            style={[styles.queueTab, queueTab === 'library' && styles.queueTabActive]}
-          >
-            <AppText variant="caption" weight="800" color={queueTab === 'library' ? colors.black : colors.textMuted}>
-              LIBRARY
-            </AppText>
-          </Pressable>
-          <Pressable
-            onPress={() => setQueueTab('url')}
-            style={[styles.queueTab, queueTab === 'url' && styles.queueTabActive]}
-          >
-            <AppText variant="caption" weight="800" color={queueTab === 'url' ? colors.black : colors.textMuted}>
-              ADD URL
-            </AppText>
-          </Pressable>
+          {[
+            { key: 'library', label: `QUEUE (${media.length})` },
+            { key: 'local', label: 'LOCAL' },
+            { key: 'thirdParty', label: '3RD-PARTY' },
+          ].map((tab) => (
+            <Pressable
+              key={tab.key}
+              onPress={() => setQueueTab(tab.key)}
+              style={[styles.queueTab, queueTab === tab.key && styles.queueTabActive]}
+            >
+              <AppText
+                variant="caption"
+                weight="800"
+                color={queueTab === tab.key ? colors.black : colors.textMuted}
+              >
+                {tab.label}
+              </AppText>
+            </Pressable>
+          ))}
         </View>
 
         {queueTab === 'library' ? (
           <ScrollView style={styles.mediaScroll} showsVerticalScrollIndicator={false}>
             {isHost ? (
-              <Button
-                title={uploading ? 'Uploading…' : 'Upload from device'}
-                icon="plus"
-                variant="secondary"
-                onPress={pickMedia}
-                loading={uploading}
-                disabled={uploading}
-                style={{ marginBottom: spacing.md }}
-              />
+              <View style={styles.streamModeRow}>
+                <Pressable
+                  onPress={() => setQueueTab('local')}
+                  style={styles.streamModeBtn}
+                  accessibilityRole="button"
+                >
+                  <Icon name="music" size={16} color={colors.orange} />
+                  <AppText variant="caption" weight="800">
+                    Stream from Local
+                  </AppText>
+                </Pressable>
+                <Pressable
+                  onPress={() => setQueueTab('thirdParty')}
+                  style={styles.streamModeBtn}
+                  accessibilityRole="button"
+                >
+                  <Icon name="link" size={16} color={colors.yellow} />
+                  <AppText variant="caption" weight="800">
+                    Third-Party Source
+                  </AppText>
+                </Pressable>
+              </View>
             ) : (
               <AppText variant="caption" color={colors.textMuted} style={{ marginBottom: spacing.md }}>
                 Only the host can add or select media.
@@ -1134,7 +1267,7 @@ export default function RoomScreen({ navigation, route }) {
               <View style={styles.queueEmpty}>
                 <Icon name="music" size={26} color={colors.textFaint} />
                 <AppText variant="body" color={colors.textMuted} style={{ textAlign: 'center' }}>
-                  Nothing queued yet.
+                  Nothing queued yet. Choose Stream from Local or Third-Party Source above.
                 </AppText>
               </View>
             ) : (
@@ -1164,7 +1297,7 @@ export default function RoomScreen({ navigation, route }) {
                         {item.title}
                       </AppText>
                       <AppText variant="caption" color={colors.textMuted} numberOfLines={1}>
-                        {item.artist || (item.source === 'upload' ? 'Uploaded file' : item.provider || 'External URL')}
+                        {item.artist || (item.source === 'upload' ? 'Local upload' : item.provider || 'External source')}
                         {item.durationMs ? ` · ${formatDuration(item.durationMs)}` : ''}
                       </AppText>
                     </View>
@@ -1185,124 +1318,62 @@ export default function RoomScreen({ navigation, route }) {
             )}
             <View style={{ height: spacing.lg }} />
           </ScrollView>
-        ) : (
-          <ScrollView style={styles.mediaScroll} keyboardShouldPersistTaps="handled">
-            <View style={styles.urlForm}>
-              <Input
-                label="TITLE"
-                value={urlForm.title}
-                onChangeText={(value) => setUrlForm((current) => ({ ...current, title: value }))}
-                placeholder="Track or film name"
-                maxLength={160}
-              />
-              <Input
-                label="ARTIST / PROVIDER"
-                value={urlForm.artist}
-                onChangeText={(value) => setUrlForm((current) => ({ ...current, artist: value }))}
-                placeholder="Optional"
-                maxLength={120}
-              />
-              <Input
-                label="HTTPS MEDIA URL"
-                value={urlForm.url}
-                onChangeText={(value) => setUrlForm((current) => ({ ...current, url: value }))}
-                placeholder="https://media.example/stream.m3u8"
-                autoCapitalize="none"
-                keyboardType="url"
-              />
-              <View style={styles.typeRow}>
-                {['audio', 'video'].map((type) => (
-                  <Pressable
-                    key={type}
-                    onPress={() => setUrlForm((current) => ({ ...current, type }))}
-                    style={[styles.typeButton, urlForm.type === type && styles.typeButtonActive]}
-                  >
-                    <Icon
-                      name={type === 'audio' ? 'music' : 'video'}
-                      size={15}
-                      color={urlForm.type === type ? colors.black : colors.textMuted}
-                    />
-                    <AppText
-                      variant="caption"
-                      weight="800"
-                      color={urlForm.type === type ? colors.black : colors.textMuted}
-                    >
-                      {type.toUpperCase()}
-                    </AppText>
-                  </Pressable>
-                ))}
-              </View>
-              <View>
-                <AppText variant="caption" color={colors.textMuted} style={{ marginBottom: 6 }}>
-                  DRM (OPTIONAL)
+        ) : queueTab === 'local' ? (
+          isHost ? (
+            <View style={{ minHeight: 340 }}>
+              {uploading && uploadStatus ? (
+                <AppText variant="caption" color={colors.yellow} style={{ marginBottom: spacing.xs }}>
+                  {uploadStatus}
                 </AppText>
-                <View style={styles.drmChips}>
-                  {DRM_OPTIONS.map((option) => (
-                    <Pressable
-                      key={option.value || 'none'}
-                      onPress={() =>
-                        setUrlForm((current) => ({
-                          ...current,
-                          drmScheme: option.value,
-                          drmLicenseUrl: option.value ? current.drmLicenseUrl : '',
-                        }))
-                      }
-                      style={[
-                        styles.drmChip,
-                        urlForm.drmScheme === option.value && styles.drmChipActive,
-                      ]}
-                    >
-                      <AppText
-                        variant="micro"
-                        color={urlForm.drmScheme === option.value ? colors.black : colors.textMuted}
-                      >
-                        {option.label.toUpperCase()}
-                      </AppText>
-                    </Pressable>
-                  ))}
-                </View>
-              </View>
-              {urlForm.drmScheme ? (
-                <Input
-                  label="LICENSE URL"
-                  value={urlForm.drmLicenseUrl}
-                  onChangeText={(value) =>
-                    setUrlForm((current) => ({ ...current, drmLicenseUrl: value }))
-                  }
-                  placeholder="https://provider.example/license"
-                  autoCapitalize="none"
-                  keyboardType="url"
-                  hint="Provided by the content owner. VibeSync never bypasses DRM."
-                />
               ) : null}
-              {urlForm.drmScheme === 'fairplay' ? (
-                <>
-                  <Input label="FAIRPLAY CERTIFICATE URL" value={urlForm.drmCertificateUrl}
-                    onChangeText={(value) => setUrlForm((current) => ({ ...current, drmCertificateUrl: value }))}
-                    autoCapitalize="none" keyboardType="url" placeholder="https://provider.example/certificate" />
-                  <Input label="FAIRPLAY CONTENT ID" value={urlForm.drmContentId}
-                    onChangeText={(value) => setUrlForm((current) => ({ ...current, drmContentId: value }))}
-                    autoCapitalize="none" placeholder="Provided by the licensed provider" />
-                </>
-              ) : null}
-              <AppText variant="caption" color={colors.textMuted}>Widevine requires Android; FairPlay requires iOS and licensed certificate details. PlayReady and ClearKey are unavailable in this player.</AppText>
-              <Button
-                title="Add to queue"
-                icon="plus"
-                onPress={submitUrl}
-                loading={addingUrl}
-                style={{ marginBottom: spacing.lg }}
+              <LocalMediaBrowser
+                busy={uploading}
+                confirmLabel={uploading ? 'Uploading' : 'Upload to queue'}
+                hint="Select 1, 2, 5, 10 or more audio/video files to upload and queue for synchronized room playback."
+                onConfirmSelection={handleConfirmLocalFiles}
               />
             </View>
-          </ScrollView>
+          ) : (
+            <AppText variant="caption" color={colors.textMuted} style={{ paddingVertical: spacing.lg }}>
+              Only the host can upload local media to this room.
+            </AppText>
+          )
+        ) : isHost ? (
+          <ThirdPartySourcePicker
+            defaultMediaType={room?.mediaType || 'video'}
+            submitting={addingUrl}
+            onSubmitSource={handleThirdPartySubmit}
+          />
+        ) : (
+          <AppText variant="caption" color={colors.textMuted} style={{ paddingVertical: spacing.lg }}>
+            Only the host can add third-party sources.
+          </AppText>
         )}
+        </>
+        ) : null}
       </Sheet>
     </Screen>
   );
 }
 
 const styles = StyleSheet.create({
+  screenRoot: {
+    flex: 1,
+  },
+  bodyScroll: {
+    flex: 1,
+  },
+  collapsedScroll: {
+    height: 0,
+    opacity: 0,
+    overflow: 'hidden',
+  },
+  collapsedSlot: {
+    height: 0,
+    overflow: 'hidden',
+  },
   content: {
+    paddingHorizontal: spacing.lg,
     paddingTop: spacing.xs,
     paddingBottom: spacing.xxl,
   },
@@ -1316,7 +1387,16 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.xs,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.xs,
     marginBottom: spacing.sm,
+  },
+  offlineBannerWrap: {
+    paddingHorizontal: spacing.lg,
+  },
+  pressedControl: {
+    opacity: 0.72,
+    transform: [{ scale: 0.95 }],
   },
   iconButton: {
     width: 38,
@@ -1353,7 +1433,13 @@ const styles = StyleSheet.create({
     marginBottom: spacing.sm,
   },
   playerWrap: {
+    marginHorizontal: spacing.lg,
     borderRadius: radius.lg,
+  },
+  playerWrapFullscreen: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 40,
+    backgroundColor: colors.black,
   },
   playerBadges: {
     position: 'absolute',
@@ -1409,18 +1495,6 @@ const styles = StyleSheet.create({
     borderColor: colors.border,
     paddingHorizontal: 11,
     minHeight: 34,
-  },
-  progressWrap: {
-    marginTop: spacing.xs,
-  },
-  slider: {
-    width: '100%',
-    height: 34,
-  },
-  timeRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    marginTop: -4,
   },
   controls: {
     flexDirection: 'row',
@@ -1673,45 +1747,24 @@ const styles = StyleSheet.create({
     gap: spacing.sm,
     paddingVertical: spacing.xxl,
   },
-  urlForm: {
-    gap: spacing.sm,
-  },
-  typeRow: {
+  streamModeRow: {
     flexDirection: 'row',
     gap: spacing.sm,
+    marginBottom: spacing.md,
+    marginTop: spacing.xs,
   },
-  typeButton: {
+  streamModeBtn: {
     flex: 1,
-    minHeight: 44,
-    borderRadius: radius.md,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 8,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    borderRadius: radius.md,
     borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.raised,
-  },
-  typeButtonActive: {
-    backgroundColor: colors.offWhite,
-    borderColor: colors.offWhite,
-  },
-  drmChips: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  drmChip: {
-    paddingHorizontal: 10,
-    paddingVertical: 7,
-    borderRadius: radius.pill,
-    borderWidth: 1,
-    borderColor: colors.border,
-    backgroundColor: colors.raised,
-  },
-  drmChipActive: {
-    backgroundColor: colors.offWhite,
-    borderColor: colors.offWhite,
+    borderColor: colors.borderStrong,
+    backgroundColor: colors.card,
   },
   errorCircle: {
     width: 76,

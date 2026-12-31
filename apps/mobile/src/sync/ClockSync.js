@@ -59,6 +59,15 @@ export class ClockSync {
     };
   }
 
+  markStale() {
+    // Keep last calibrated offsetMs across brief background transitions so clock
+    // estimation never resets to raw device time before fresh samples arrive.
+    this.samples = [];
+    if (this.quality !== 'unknown') {
+      this.quality = 'stale';
+    }
+  }
+
   reset() {
     this.samples = [];
     this.offsetMs = 0;

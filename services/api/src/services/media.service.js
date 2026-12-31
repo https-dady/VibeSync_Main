@@ -73,15 +73,34 @@ async function validateFileSignature(file) {
     const text = header.toString('latin1');
     const mp4 = text.slice(4, 8) === 'ftyp';
     const ebml = header.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    const mp3 = text.startsWith('ID3') || (header[0] === 0xff && (header[1] & 0xe0) === 0xe0);
+    const ogg = text.startsWith('OggS');
+    const wav = text.startsWith('RIFF') && text.slice(8, 12) === 'WAVE';
+    const flac = text.startsWith('fLaC');
+    const adtsOrMp4 = mp4 || (header[0] === 0xff && (header[1] & 0xf6) === 0xf0);
     const valid = {
-      'audio/mpeg': text.startsWith('ID3') || header[0] === 0xff && (header[1] & 0xe0) === 0xe0,
-      'audio/aac': header[0] === 0xff && (header[1] & 0xf6) === 0xf0,
-      'audio/mp4': mp4, 'video/mp4': mp4, 'video/quicktime': mp4 || ['moov', 'mdat', 'wide'].includes(text.slice(4, 8)),
-      'audio/ogg': text.startsWith('OggS'), 'video/ogg': text.startsWith('OggS'),
-      'audio/wav': text.startsWith('RIFF') && text.slice(8, 12) === 'WAVE',
-      'audio/x-wav': text.startsWith('RIFF') && text.slice(8, 12) === 'WAVE',
-      'audio/flac': text.startsWith('fLaC'), 'audio/x-flac': text.startsWith('fLaC'),
-      'audio/webm': ebml, 'video/webm': ebml, 'video/x-matroska': ebml,
+      'audio/mpeg': mp3,
+      'audio/mp3': mp3,
+      'audio/x-mpeg': mp3,
+      'audio/aac': adtsOrMp4,
+      'audio/mp4': mp4,
+      'audio/x-m4a': mp4,
+      'audio/m4a': mp4,
+      'video/mp4': mp4,
+      'video/x-m4v': mp4,
+      'video/3gpp': mp4,
+      'video/quicktime': mp4 || ['moov', 'mdat', 'wide'].includes(text.slice(4, 8)),
+      'audio/ogg': ogg,
+      'audio/opus': ogg,
+      'application/ogg': ogg,
+      'video/ogg': ogg,
+      'audio/wav': wav,
+      'audio/x-wav': wav,
+      'audio/flac': flac,
+      'audio/x-flac': flac,
+      'audio/webm': ebml,
+      'video/webm': ebml,
+      'video/x-matroska': ebml,
       'video/mpeg': header[0] === 0 && header[1] === 0 && header[2] === 1,
     };
     if (!bytesRead || !valid[file.mimetype]) throw ApiError.badRequest('File content does not match its declared media format', 'INVALID_MEDIA_CONTENT');

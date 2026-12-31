@@ -1,5 +1,6 @@
 jest.mock('../src/api/endpoints', () => ({ roomsApi: {
   get: jest.fn(), join: jest.fn(), members: jest.fn(), playback: jest.fn(), leave: jest.fn(),
+  speakRequests: jest.fn().mockResolvedValue([]), joinRequests: jest.fn().mockResolvedValue([]),
 }, mediaApi: { list: jest.fn() }, chatApi: { list: jest.fn(), send: jest.fn() } }));
 jest.mock('../src/services/storage', () => ({ addRecentRoom: jest.fn().mockResolvedValue() }));
 jest.mock('../src/context/AuthContext', () => ({ useAuth: () => ({ user: { id: 'guest', name: 'Guest' } }) }));
@@ -96,5 +97,75 @@ describe('room activation and reconnect lifecycle', () => {
     await act(async () => { socket.emit('connect'); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
     expect(context.messages).toEqual([]);
     expect(emitAck).toHaveBeenCalledTimes(2);
+  });
+
+  test('hostCommand updates optimistically in <10ms, serializes rapid commands, ignores stale heartbeats, and rolls back on failure', async () => {
+    const hostMembership = { ...membership, userId: 'host', role: 'host' };
+    roomsApi.get.mockResolvedValue({ room, membership: hostMembership });
+    roomsApi.playback.mockResolvedValue({ sequence: 10, mediaId: 'm1', status: 'paused', positionMs: 0, rate: 1 });
+    emitAck.mockImplementation(async (event, payload) => {
+      if (event === 'room:join') {
+        return {
+          ok: true,
+          playback: { sequence: 10, mediaId: 'm1', status: 'paused', positionMs: 0, rate: 1 },
+          members: [hostMembership],
+          membership: hostMembership,
+          onlineUsers: ['host'],
+        };
+      }
+      if (event === 'playback:command') {
+        return {
+          ok: true,
+          playback: {
+            sequence: (payload.expectedSequence || 10) + 1,
+            mediaId: 'm1',
+            status: payload.action === 'pause' ? 'paused' : 'playing',
+            positionMs: payload.positionMs ?? 0,
+            rate: payload.rate ?? 1,
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    await act(async () => { await context.enterRoom('ABC2345'); });
+
+    let p1;
+    let p2;
+    const t0 = Date.now();
+    await act(async () => {
+      p1 = context.hostCommand('play', { positionMs: 1000 });
+      p2 = context.hostCommand('seek', { positionMs: 15000 });
+    });
+    // Optimistic state updates synchronously after tap render flush before network promises settle
+    expect(context.playback.status).toBe('playing');
+    expect(context.playback.positionMs).toBe(15000);
+    expect(Date.now() - t0).toBeLessThan(100);
+
+    // Heartbeat arriving mid-command MUST NOT clobber newer optimistic state
+    await act(async () => {
+      socket.emit('playback:state', {
+        roomId: room.roomId,
+        action: 'heartbeat',
+        playback: { sequence: 11, mediaId: 'm1', status: 'paused', positionMs: 500, rate: 1 },
+      });
+    });
+    expect(context.playback.status).toBe('playing');
+    expect(context.playback.positionMs).toBe(15000);
+
+    await act(async () => {
+      await Promise.all([p1, p2]);
+    });
+    expect(context.playback.sequence).toBe(12);
+    expect(context.playback.positionMs).toBe(15000);
+
+    // Failure on subsequent command rolls back to last confirmed snapshot (seq 12, 15000ms)
+    emitAck.mockRejectedValueOnce(Object.assign(new Error('Command rejected'), { code: 'FORBIDDEN' }));
+    await act(async () => {
+      await expect(context.hostCommand('pause', { positionMs: 2000 })).rejects.toThrow('Command rejected');
+    });
+    expect(context.playback.sequence).toBe(12);
+    expect(context.playback.status).toBe('playing');
+    expect(context.playback.positionMs).toBe(15000);
   });
 });

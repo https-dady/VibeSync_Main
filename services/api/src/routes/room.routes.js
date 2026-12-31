@@ -65,6 +65,7 @@ const playbackCommandSchema = z.object({
   rate: z.number().min(0.25).max(3).optional(),
   expectedSequence: z.number().int().nonnegative().optional(),
   startAtServerMs: z.number().finite().optional(),
+  autoplay: z.boolean().optional(),
 });
 
 async function loadRoom(req, res, next) {
@@ -307,6 +308,7 @@ router.post(
 router.post(
   '/:roomId/media/url',
   writeLimiter,
+  requireHost,
   validate(
     z.object({
       title: z.string().trim().min(1).max(160),
@@ -316,6 +318,7 @@ router.post(
       mimeType: z.string().max(120).optional(),
       durationMs: z.coerce.number().min(0).max(86_400_000).default(0),
       provider: z.string().max(80).default(''),
+      mediaIdentifier: z.string().trim().max(256).optional(),
       drmScheme: z.enum(['', 'widevine', 'fairplay', 'playready', 'clearkey']).default(''),
       drmLicenseUrl: z.union([z.string().url().max(2048), z.literal('')]).default(''),
       drmCertificateUrl: z.union([z.string().url().max(2048), z.literal('')]).default(''),
@@ -331,6 +334,7 @@ router.post(
 router.delete(
   '/:roomId/media/:mediaId',
   writeLimiter,
+  requireHost,
   asyncHandler(async (req, res) => {
     await mediaService.deleteMedia(req.room, req.user._id, req.params.mediaId);
     res.status(204).end();
