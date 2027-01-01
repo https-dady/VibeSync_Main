@@ -20,6 +20,8 @@ async function start() {
 
   const app = createApp();
   const server = http.createServer(app);
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   const io = createRealtime(server);
   app.set('io', io);
   const stopSfuReconciliation = sfu.startReconciliation();

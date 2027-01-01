@@ -7,15 +7,29 @@ import Button from './Button';
 import Icon from './Icon';
 import { useToast } from './Toast';
 
-export default function QRShareCard({ roomCode, shareLink, compact = false }) {
+export default function QRShareCard({
+  roomCode,
+  shareLink,
+  qrValue,
+  eyebrow = 'ROOM CODE',
+  subtitle = 'Scan with a phone camera or share the invite link.',
+  hintText = 'Guests can also enter this code in Join Room.',
+  compact = false,
+  onSharePress,
+}) {
   const { showToast } = useToast();
+  const encodedValue = qrValue || shareLink || `vibesync://room/${roomCode}`;
 
   const onShare = async () => {
+    if (onSharePress) {
+      onSharePress();
+      return;
+    }
     try {
       await Share.share({
         title: `Join ${roomCode} on VibeSync`,
-        message: `Join my synchronized VibeSync room ${roomCode}\n${shareLink}`,
-        url: shareLink,
+        message: `Join my synchronized VibeSync room ${roomCode}\n${shareLink || encodedValue}`,
+        ...(shareLink ? { url: shareLink } : {}),
       });
     } catch (error) {
       showToast('Could not open the share sheet', 'error');
@@ -26,7 +40,7 @@ export default function QRShareCard({ roomCode, shareLink, compact = false }) {
     <View style={[styles.base, compact && styles.compact]}>
       <View style={styles.qrWrap}>
         <QRCode
-          value={shareLink || `vibesync://room/${roomCode}`}
+          value={encodedValue}
           size={compact ? 104 : 150}
           color={colors.black}
           backgroundColor={colors.offWhite}
@@ -35,14 +49,14 @@ export default function QRShareCard({ roomCode, shareLink, compact = false }) {
       </View>
       <View style={styles.info}>
         <AppText variant="micro" color={colors.textMuted}>
-          ROOM CODE
+          {eyebrow}
         </AppText>
         <AppText variant={compact ? 'section' : 'title'} style={styles.code}>
           {roomCode}
         </AppText>
         {!compact ? (
           <AppText variant="caption" color={colors.textMuted} style={{ marginBottom: spacing.md }}>
-            Scan with a phone camera or share the invite link.
+            {subtitle}
           </AppText>
         ) : null}
         <Button
@@ -57,8 +71,8 @@ export default function QRShareCard({ roomCode, shareLink, compact = false }) {
       {!compact ? (
         <View style={styles.hint}>
           <Icon name="qr" size={14} color={colors.yellow} />
-          <AppText variant="caption" color={colors.textFaint}>
-            Guests can also enter this code in Join Room.
+          <AppText variant="caption" color={colors.textFaint} style={{ flex: 1 }}>
+            {hintText}
           </AppText>
         </View>
       ) : null}

@@ -13,6 +13,7 @@ import QRShareCard from '../components/QRShareCard';
 import { useToast } from '../components/Toast';
 import { useRoom } from '../context/RoomContext';
 import { APP_SCHEME, WEB_URL } from '../config';
+import { createOnlineRoomQr } from '../utils/qrPayloads';
 
 export default function ShareRoomScreen({ navigation, route }) {
   const { room, members, isHost } = useRoom();
@@ -77,7 +78,13 @@ export default function ShareRoomScreen({ navigation, route }) {
           </AppText>
         </View>
 
-        <QRShareCard roomCode={roomCode} shareLink={shareLink} />
+        <QRShareCard
+          roomCode={roomCode}
+          shareLink={shareLink}
+          qrValue={createOnlineRoomQr(roomCode)}
+          eyebrow="TOKEN-FREE ONLINE QR"
+          hintText="Contains only the expiring room invite reference — never auth tokens or passwords."
+        />
 
         <Button title="Share invite" icon="share" onPress={share} size="lg" />
         <Button

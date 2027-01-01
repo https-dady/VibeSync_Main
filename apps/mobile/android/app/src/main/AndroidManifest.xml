@@ -3,6 +3,7 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
 
     <!-- WebRTC voice publishing. Requested at runtime when a speaker is approved. -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -28,6 +29,7 @@
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
 
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
     <!-- Android 11+ explicit package visibility for supported third-party streaming & player integrations. -->
     <queries>
@@ -93,5 +95,10 @@
             <data android:scheme="https" android:host="vibesync.app" android:pathPrefix="/r/" />
         </intent-filter>
       </activity>
+      <activity
+        android:name="com.vibesync.qr.QrScannerActivity"
+        android:exported="false"
+        android:screenOrientation="portrait"
+        android:theme="@style/AppTheme" />
     </application>
 </manifest>

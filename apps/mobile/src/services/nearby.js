@@ -171,6 +171,12 @@ export async function removeMediaItem(itemId) {
   return module.removeMediaItem(itemId);
 }
 
+export async function clearMediaQueue() {
+  const module = requireNative();
+  if (!module.clearMediaQueue) throw new Error('Update the Android build to clear the active nearby queue.');
+  return module.clearMediaQueue();
+}
+
 export async function sendHostMessage(body) {
   const module = requireNative();
   return module.sendHostMessage(body);

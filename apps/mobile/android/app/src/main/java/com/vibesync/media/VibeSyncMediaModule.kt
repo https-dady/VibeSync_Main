@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -59,6 +60,8 @@ class VibeSyncMediaModule(private val reactContext: ReactApplicationContext) :
   private val mainHandler = Handler(Looper.getMainLooper())
   private val executor = Executors.newSingleThreadExecutor()
   private var savedOrientation: Int? = null
+  private var wasPortraitBeforeFullscreen = false
+  @Volatile private var activeFullscreen = false
 
   override fun getName(): String = NAME
 
@@ -73,8 +76,11 @@ class VibeSyncMediaModule(private val reactContext: ReactApplicationContext) :
       try {
         val window = activity.window
         if (fullscreen) {
+          activeFullscreen = true
           if (savedOrientation == null) {
             savedOrientation = activity.requestedOrientation
+            wasPortraitBeforeFullscreen =
+              activity.resources.configuration.orientation == Configuration.ORIENTATION_PORTRAIT
           }
           activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
           if (window != null) {
@@ -86,9 +92,24 @@ class VibeSyncMediaModule(private val reactContext: ReactApplicationContext) :
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
           }
         } else {
-          activity.requestedOrientation =
-            savedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+          activeFullscreen = false
+          val targetSaved = savedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+          val restorePortraitFirst =
+            wasPortraitBeforeFullscreen &&
+              (targetSaved == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED ||
+                targetSaved == ActivityInfo.SCREEN_ORIENTATION_SENSOR)
           savedOrientation = null
+          wasPortraitBeforeFullscreen = false
+          if (restorePortraitFirst) {
+            activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+            mainHandler.postDelayed({
+              if (!activeFullscreen && !activity.isFinishing && !activity.isDestroyed) {
+                activity.requestedOrientation = targetSaved
+              }
+            }, 750)
+          } else {
+            activity.requestedOrientation = targetSaved
+          }
           if (window != null) {
             WindowCompat.setDecorFitsSystemWindows(window, true)
             val controller = WindowInsetsControllerCompat(window, window.decorView)

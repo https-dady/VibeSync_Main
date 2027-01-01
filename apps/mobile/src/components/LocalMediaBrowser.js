@@ -356,7 +356,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.sm,
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
     borderWidth: 1,
     borderColor: colors.borderStrong,
     borderRadius: radius.md,
@@ -379,7 +379,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
   },
   filterPillActive: {
     backgroundColor: colors.orange,

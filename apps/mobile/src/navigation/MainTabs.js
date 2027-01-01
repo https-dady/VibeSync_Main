@@ -19,8 +19,12 @@ const TAB_META = {
   Profile: { icon: 'user', label: 'You' },
 };
 
-function VibeTabBar({ state, navigation }) {
+function VibeTabBar({ state, descriptors, navigation }) {
   const insets = useSafeAreaInsets();
+  const focusedKey = state.routes[state.index]?.key;
+  if (descriptors?.[focusedKey]?.options?.tabBarStyle?.display === 'none') {
+    return null;
+  }
   return (
     <View style={[styles.shell, { paddingBottom: Math.max(insets.bottom, 10) }]}>
       <View style={styles.bar}>

@@ -324,4 +324,55 @@ describe('VibeSync multi-file queue, third-party matrix, and multi-guest sync re
       if (lateSocket) lateSocket.disconnect();
     }
   });
+
+  test('Priority 1 media streaming: serves uncompressed HTTP 206 byte ranges, cache headers, and handles rapid ExoPlayer chunk bursts without 429', async () => {
+    const host = await newUser('streamhost');
+    const guest = await newUser('streamguest');
+    const room = await createRoom(host, { mediaType: 'video' });
+
+    await request(server.app)
+      .post(`/api/rooms/${room.roomId}/join`)
+      .set(authed(guest.accessToken))
+      .send({})
+      .expect(200);
+
+    // Valid MP4 ftyp header + 4KB payload for real byte-range slicing
+    const mp4Header = Buffer.from([
+      0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
+      0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00,
+    ]);
+    const bodyPayload = Buffer.concat([mp4Header, Buffer.alloc(4096, 0x41)]);
+
+    const upload = await request(server.app)
+      .post(`/api/rooms/${room.roomId}/media/upload`)
+      .set(authed(host.accessToken))
+      .attach('file', bodyPayload, { filename: 'sample.mp4', contentType: 'video/mp4' })
+      .expect(201);
+
+    const streamUrl = `/api/media/${upload.body.media.id}/stream`;
+
+    // Byte-range read even with gzip advertised must return uncompressed 206 + range + cache headers
+    const rangeRes = await request(server.app)
+      .get(streamUrl)
+      .set(authed(guest.accessToken))
+      .set('Range', 'bytes=0-127')
+      .set('Accept-Encoding', 'gzip, deflate')
+      .expect(206);
+
+    expect(rangeRes.headers['accept-ranges']).toBe('bytes');
+    expect(rangeRes.headers['content-range']).toMatch(/^bytes 0-127\//);
+    expect(rangeRes.headers['content-encoding']).toBeUndefined();
+    expect(rangeRes.headers['cache-control']).toBe('private, max-age=300');
+
+    // Burst of sequential ExoPlayer chunks succeeds cleanly without spurious 429 rate limits
+    const burst = await Promise.all(
+      Array.from({ length: 24 }, (_, idx) =>
+        request(server.app)
+          .get(streamUrl)
+          .set(authed(guest.accessToken))
+          .set('Range', `bytes=${idx * 64}-${idx * 64 + 63}`),
+      ),
+    );
+    expect(burst.every((r) => r.status === 206)).toBe(true);
+  });
 });

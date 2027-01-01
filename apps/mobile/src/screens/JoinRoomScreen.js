@@ -21,6 +21,7 @@ import { roomsApi } from '../api/endpoints';
 import { apiError } from '../api/client';
 import { getRecentRooms } from '../services/storage';
 import { normalizeInviteCode, parseInviteUrl } from '../utils/deepLinks';
+import { parseRoomQrPayload, scanRoomQrCode } from '../utils/qrPayloads';
 
 export default function JoinRoomScreen({ navigation, route }) {
   const initialCode = route.params?.roomCode || '';
@@ -35,6 +36,7 @@ export default function JoinRoomScreen({ navigation, route }) {
   const [pending, setPending] = useState(null);
   const [rejected, setRejected] = useState(false);
   const [looking, setLooking] = useState(false);
+  const [scanningQr, setScanningQr] = useState(false);
   const [joining, setJoining] = useState(false);
   const [error, setError] = useState('');
   const [recent, setRecent] = useState([]);
@@ -105,6 +107,51 @@ export default function JoinRoomScreen({ navigation, route }) {
     if (initialCode) lookUp(initialCode);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [initialCode]);
+
+  const handleScanQr = useCallback(async () => {
+    if (scanningQr) return;
+    setScanningQr(true);
+    setError('');
+    try {
+      const result = await scanRoomQrCode({
+        title: 'Scan VibeSync Room QR',
+        hint: 'Align the host QR code inside the frame to validate and join',
+      });
+      if (!mounted.current) return;
+      const parsed = parseRoomQrPayload(result?.rawValue);
+      if (!parsed.valid) {
+        setDetails(null);
+        setError(parsed.message || 'Invalid QR code.');
+        showToast(parsed.message || 'Invalid QR code.', 'error');
+        return;
+      }
+      if (parsed.kind === 'nearby') {
+        showToast('Offline Nearby QR scanned — opening local join.', 'default');
+        navigation.navigate('Nearby', { nearbyQr: parsed, autoJoinQr: true });
+        return;
+      }
+      if (joined && activeRoom?.roomId === parsed.roomCode) {
+        showToast('Already connected to this room — returning to playback.', 'default');
+        navigation.replace('Room', { roomCode: parsed.roomCode });
+        return;
+      }
+      setCode(parsed.roomCode);
+      setDetails(null);
+      setNeedPassword(false);
+      await lookUp(parsed.roomCode);
+    } catch (caught) {
+      if (!mounted.current) return;
+      if (caught?.code === 'QR_CANCELLED') return;
+      const msg =
+        caught?.code === 'CAMERA_PERMISSION_DENIED'
+          ? 'Camera permission is required to scan room QR codes. Enable Camera in Android Settings or enter the room code manually.'
+          : caught?.message || 'Unable to scan QR code.';
+      setError(msg);
+      showToast(msg, 'error');
+    } finally {
+      if (mounted.current) setScanningQr(false);
+    }
+  }, [activeRoom?.roomId, joined, lookUp, navigation, scanningQr, showToast]);
 
   const finishJoin = useCallback(
     async (roomCode) => {
@@ -340,6 +387,19 @@ export default function JoinRoomScreen({ navigation, route }) {
         />
       </View>
 
+      <View style={styles.qrActionsRow}>
+        <Button
+          title="Scan QR code"
+          variant="outline"
+          size="sm"
+          icon="qr"
+          onPress={handleScanQr}
+          loading={scanningQr}
+          accessibilityLabel="Scan room QR code"
+          style={{ flex: 1 }}
+        />
+      </View>
+
       {error && !needPassword ? (
         <View style={styles.error}>
           <Icon name="wifiOff" size={16} color={colors.orange} />
@@ -531,6 +591,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'flex-start',
     gap: spacing.sm,
+  },
+  qrActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: spacing.sm,
   },
   codeInput: {
     letterSpacing: 3,

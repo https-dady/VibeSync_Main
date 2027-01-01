@@ -21,6 +21,7 @@ import Input from '../components/Input';
 import ListRow from '../components/ListRow';
 import Logo from '../components/Logo';
 import PlaybackScrubber from '../components/PlaybackScrubber';
+import QRShareCard from '../components/QRShareCard';
 import LocalMediaBrowser from '../components/LocalMediaBrowser';
 import ThirdPartySourcePicker from '../components/ThirdPartySourcePicker';
 import Sheet from '../components/Sheet';
@@ -35,6 +36,7 @@ import { apiError } from '../api/client';
 import useReducedMotion from '../hooks/useReducedMotion';
 import { useAuth } from '../context/AuthContext';
 import { logDiag, startTiming } from '../utils/diagnostics';
+import { createOnlineRoomQr } from '../utils/qrPayloads';
 
 function RoundControl({ icon, label, onPress, active, disabled, size = 50, iconSize = 21 }) {
   return (
@@ -597,6 +599,15 @@ export default function RoomScreen({ navigation, route }) {
               </View>
             </View>
             <Pressable
+              onPress={() => setSheet('qr')}
+              style={({ pressed }) => [styles.iconButton, pressed && styles.pressedControl]}
+              accessibilityLabel="Show room QR"
+              accessibilityRole="button"
+              hitSlop={6}
+            >
+              <Icon name="qr" size={18} />
+            </Pressable>
+            <Pressable
               onPress={() => navigation.navigate('ShareRoom', { roomCode: room.roomId })}
               style={({ pressed }) => [styles.iconButton, pressed && styles.pressedControl]}
               accessibilityLabel="Share room"
@@ -655,6 +666,10 @@ export default function RoomScreen({ navigation, route }) {
           onToggleFullscreen={toggleFullscreen}
           onGuestControlBlocked={(msg) => showToast(msg, 'default')}
           reduceMotion={reduceMotion}
+          trackSubtitle={media.length > 1 ? `Queue · ${Math.max(1, media.findIndex((m) => String(m.id) === String(playback?.mediaId)) + 1)}/${media.length}` : room.name}
+          hasQueueNavigation={media.length > 1}
+          onStepTrack={handleStepQueue}
+          onOpenQueue={() => setSheet('queue')}
         />
         {!isFullscreen && currentMedia && currentMedia.type !== 'video' ? (
           <View style={styles.playerBadges} pointerEvents="none">
@@ -1113,6 +1128,12 @@ export default function RoomScreen({ navigation, route }) {
         <View style={styles.actionSheet}>
           <ListRow
             icon="qr"
+            title="Show room QR"
+            subtitle="Display scannable token-free room QR"
+            onPress={() => setSheet('qr')}
+          />
+          <ListRow
+            icon="share"
             title="Share invite"
             subtitle={`Code ${room.roomId}`}
             onPress={() => {
@@ -1180,6 +1201,25 @@ export default function RoomScreen({ navigation, route }) {
             }}
           />
         </View>
+        ) : null}
+      </Sheet>
+
+      <Sheet visible={sheet === 'qr'} onClose={() => setSheet(null)} title="Room QR code">
+        {sheet === 'qr' ? (
+          <View style={styles.actionSheet}>
+            <QRShareCard
+              roomCode={room.roomId}
+              shareLink={room.shareLink}
+              qrValue={createOnlineRoomQr(room.roomId)}
+              eyebrow="SCAN TO JOIN ONLINE ROOM"
+              subtitle={`Room ${room.roomId} · ${room.name}`}
+              hintText="Token-free invite valid for 24 hours. Room passwords and approval rules still apply."
+              onSharePress={() => {
+                setSheet(null);
+                navigation.navigate('ShareRoom', { roomCode: room.roomId });
+              }}
+            />
+          </View>
         ) : null}
       </Sheet>
 

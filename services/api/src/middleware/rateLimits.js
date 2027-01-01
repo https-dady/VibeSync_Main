@@ -45,6 +45,14 @@ const uploadLimiter = buildLimiter({
   message: 'Too many uploads. Try again later.',
 });
 
+const mediaStreamLimiter = buildLimiter({
+  windowMs: 60 * 1000,
+  max: 1200,
+  message: 'Too many media chunk requests. Slow down.',
+  keyGenerator: (req) =>
+    req.user ? `media:${req.user._id.toString()}` : `media_ip:${ipKeyGenerator(req.ip)}`,
+});
+
 const chatRestLimiter = buildLimiter({
   windowMs: 60 * 1000,
   max: 40,
@@ -53,4 +61,12 @@ const chatRestLimiter = buildLimiter({
     req.user ? `user:${req.user._id.toString()}` : `ip:${ipKeyGenerator(req.ip)}`,
 });
 
-module.exports = { authLimiter, apiLimiter, writeLimiter, uploadLimiter, chatRestLimiter, buildLimiter };
+module.exports = {
+  authLimiter,
+  apiLimiter,
+  writeLimiter,
+  uploadLimiter,
+  mediaStreamLimiter,
+  chatRestLimiter,
+  buildLimiter,
+};

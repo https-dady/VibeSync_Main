@@ -59,14 +59,26 @@ function createApp() {
       maxAge: 86400,
     }),
   );
-  app.use(compression());
+  app.use(
+    compression({
+      filter(req, res) {
+        if (req.path.startsWith('/api/media/') || req.headers.range) {
+          return false;
+        }
+        return compression.filter(req, res);
+      },
+    }),
+  );
   app.post('/api/rtc/livekit-webhook', express.raw({ type: ['application/webhook+json', 'application/json'], limit: '256kb' }), require('./services/sfu.service').webhook);
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ extended: false, limit: '64kb' }));
   app.use(sanitizeRequest);
 
   app.use('/api/health', healthRoutes);
-  app.use('/api', apiLimiter);
+  app.use('/api', (req, res, next) => {
+    if (req.path.startsWith('/media/')) return next();
+    return apiLimiter(req, res, next);
+  });
   app.use('/api/auth', authRoutes);
   app.use('/api/rooms', roomRoutes);
   app.use('/api/media', mediaRoutes);

@@ -106,6 +106,7 @@ export function RoomProvider({ children }) {
   const commandEpochRef = useRef(0);
   const commandChainRef = useRef(Promise.resolve());
   const lastConfirmedPlaybackRef = useRef(null);
+  const lastCommandAtRef = useRef(0);
 
   const update = useCallback((patch) => {
     const next = typeof patch === 'function' ? patch(stateRef.current) : { ...stateRef.current, ...patch };
@@ -136,7 +137,10 @@ export function RoomProvider({ children }) {
   const applyPlayback = useCallback(
     (playback, meta = null) => {
       if (!playback) return;
-      if (inFlightCommandsRef.current > 0 && meta?.action === 'heartbeat') {
+      if (
+        meta?.action === 'heartbeat' &&
+        (inFlightCommandsRef.current > 0 || Date.now() - lastCommandAtRef.current < 1800)
+      ) {
         logDiag('sync', 'ignoredHeartbeatDuringCommand', { sequence: playback.sequence });
         return;
       }
@@ -150,12 +154,15 @@ export function RoomProvider({ children }) {
           });
           return current;
         }
-        lastConfirmedPlaybackRef.current = playback;
+        const taggedPlayback = meta?.action
+          ? { ...playback, lastAction: meta.action }
+          : playback;
+        lastConfirmedPlaybackRef.current = taggedPlayback;
         let media = current.media;
-        if (playback.media?.id && !media.some((item) => item.id === playback.media.id)) {
-          media = [playback.media, ...media];
+        if (taggedPlayback.media?.id && !media.some((item) => item.id === taggedPlayback.media.id)) {
+          media = [taggedPlayback.media, ...media];
         }
-        return { ...current, playback, media };
+        return { ...current, playback: taggedPlayback, media };
       });
     },
     [update],
@@ -523,6 +530,7 @@ export function RoomProvider({ children }) {
       const finishTiming = startTiming('sync', `hostCommand:${action}`, { roomId });
       inFlightCommandsRef.current += 1;
       commandEpochRef.current += 1;
+      lastCommandAtRef.current = Date.now();
 
       if (canOptimisticallyUpdate) {
         update((existing) => {

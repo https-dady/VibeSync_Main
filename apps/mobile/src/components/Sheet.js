@@ -20,7 +20,7 @@ export default function Sheet({ visible, onClose, title, children, style }) {
       <Pressable style={StyleSheet.absoluteFill} onPress={onClose} accessibilityLabel="Close sheet" />
         <Pressable
           style={[styles.sheet, { paddingBottom: Math.max(insets.bottom, spacing.lg) }, style]}
-          onPress={(event) => event.stopPropagation()}
+          onPress={(event) => event?.stopPropagation?.()}
         >
           <View style={styles.handle} />
           <View style={styles.header}>
@@ -41,21 +41,27 @@ export default function Sheet({ visible, onClose, title, children, style }) {
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: colors.scrim,
+    backgroundColor: colors.modalScrim,
     justifyContent: 'flex-end',
   },
   sheet: {
     width: '100%',
     maxWidth: 760,
     alignSelf: 'center',
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalSurface,
     borderTopLeftRadius: radius.xxl,
     borderTopRightRadius: radius.xxl,
     borderWidth: 1,
-    borderColor: colors.border,
+    borderBottomWidth: 0,
+    borderColor: 'rgba(241, 243, 245, 0.16)',
     paddingHorizontal: spacing.xl,
     paddingTop: spacing.sm,
     maxHeight: '90%',
+    shadowColor: colors.black,
+    shadowOffset: { width: 0, height: -10 },
+    shadowOpacity: 0.6,
+    shadowRadius: 24,
+    elevation: 24,
   },
   handle: {
     width: 42,
@@ -70,6 +76,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: spacing.lg,
+    paddingBottom: spacing.md,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+    marginBottom: spacing.md,
   },
 });

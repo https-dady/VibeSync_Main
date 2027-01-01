@@ -126,6 +126,13 @@ dependencies {
     implementation("com.facebook.react:react-android")
     // Local HTTP server used by the offline nearby transport.
     implementation("org.nanohttpd:nanohttpd:2.3.1")
+    // Bundled offline CameraX + ZXing QR code scanning (no cloud or Play Services dependency).
+    implementation("androidx.camera:camera-core:1.4.1")
+    implementation("androidx.camera:camera-camera2:1.4.1")
+    implementation("androidx.camera:camera-lifecycle:1.4.1")
+    implementation("androidx.camera:camera-view:1.4.1")
+    implementation("com.google.guava:guava:33.3.1-android")
+    implementation("com.google.zxing:core:3.5.3")
 
     if (hermesEnabled.toBoolean()) {
         implementation("com.facebook.react:hermes-android")

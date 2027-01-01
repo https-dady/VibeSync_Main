@@ -418,7 +418,7 @@ const styles = StyleSheet.create({
     backgroundColor: colors.yellowSoft,
   },
   matrixBox: {
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -457,7 +457,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
   },
   appTileSelected: {
     borderColor: colors.orange,
@@ -482,14 +482,14 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
   },
   platformChipActive: {
     backgroundColor: colors.yellow,
     borderColor: colors.yellow,
   },
   capabilityCard: {
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.borderStrong,
@@ -525,7 +525,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.md,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
   },
   typeButtonActive: {
     backgroundColor: colors.orange,
@@ -541,7 +541,7 @@ const styles = StyleSheet.create({
     borderRadius: radius.pill,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.card,
+    backgroundColor: colors.modalCard,
   },
   drmChipActive: {
     backgroundColor: colors.yellow,

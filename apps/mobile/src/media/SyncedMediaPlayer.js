@@ -15,7 +15,6 @@ import {
   StyleSheet,
   View,
 } from 'react-native';
-import Slider from '@react-native-community/slider';
 import Video from 'react-native-video';
 import { WebView } from 'react-native-webview';
 import { mediaApi } from '../api/endpoints';
@@ -25,9 +24,9 @@ import { subscribeAuthEvents } from '../services/authEvents';
 import { colors, radius } from '../theme';
 import AppText from '../components/AppText';
 import Icon, { Waveform } from '../components/Icon';
+import VideoControlsOverlay, { RESIZE_MODES } from '../components/VideoControlsOverlay';
 import { decideCorrection, expectedPosition } from '../sync/PlaybackSync';
 import { HOST_HEARTBEAT_INTERVAL_MS } from '../config';
-import { formatDuration } from '../utils/format';
 import { logDiag } from '../utils/diagnostics';
 import {
   buildSoundCloudHtml,
@@ -41,463 +40,21 @@ import {
 } from '../thirdParty';
 
 const DRM_SCHEMES = new Set(['widevine', 'fairplay']);
-const SPEED_OPTIONS = [0.5, 0.75, 1, 1.25, 1.5, 2];
-const RESIZE_MODES = [
-  { key: 'contain', label: 'FIT' },
-  { key: 'cover', label: 'FILL' },
-  { key: 'stretch', label: 'STRETCH' },
-];
 
+// Healthy look-ahead buffers without premature RNVLoadControl heap throttling.
 const ANDROID_BUFFER_CONFIG = {
-  minBufferMs: 8000,
-  maxBufferMs: 30000,
-  bufferForPlaybackMs: 1500,
-  bufferForPlaybackAfterRebufferMs: 2500,
-  maxHeapAllocationPercent: 0.2,
+  minBufferMs: 15000,
+  maxBufferMs: 50000,
+  bufferForPlaybackMs: 2000,
+  bufferForPlaybackAfterRebufferMs: 4000,
+  backBufferDurationMs: 15000,
+  maxHeapAllocationPercent: 0.45,
+  minBufferMemoryReservePercent: 0.1,
 };
 
 const IOS_VIDEO_CONFIG = {
-  preferredForwardBufferDuration: 6,
+  preferredForwardBufferDuration: 10,
 };
-
-const VideoControlsOverlay = React.memo(
-  forwardRef(function VideoControlsOverlay(
-    {
-      title,
-      fullscreen,
-      isHost,
-      paused,
-      loaded,
-      buffering,
-      synchronizing,
-      connectionState,
-      playbackStatus,
-      rate,
-      volume,
-      muted,
-      resizeMode,
-      initialDurationMs,
-      onTogglePlayPause,
-      onSkip,
-      onSeekCommit,
-      onSelectRate,
-      onCycleResizeMode,
-      onToggleMute,
-      onChangeVolume,
-      onToggleFullscreen,
-      onGuestBlocked,
-      onResetHideTimer,
-      onBackgroundTap,
-    },
-    ref,
-  ) {
-    const [posMs, setPosMs] = useState(0);
-    const [durMs, setDurMs] = useState(initialDurationMs || 0);
-    const [scrubbing, setScrubbing] = useState(false);
-    const [scrubMs, setScrubMs] = useState(0);
-    const [showSpeeds, setShowSpeeds] = useState(false);
-    const [showVolume, setShowVolume] = useState(false);
-    const scrubbingRef = useRef(false);
-
-    useEffect(() => {
-      if (initialDurationMs > 0 && durMs <= 0) {
-        setDurMs(initialDurationMs);
-      }
-    }, [durMs, initialDurationMs]);
-
-    useImperativeHandle(
-      ref,
-      () => ({
-        setProgress(nextPosMs, nextDurMs) {
-          if (!scrubbingRef.current && Number.isFinite(nextPosMs)) {
-            setPosMs(Math.max(0, nextPosMs));
-          }
-          if (Number.isFinite(nextDurMs) && nextDurMs > 0) {
-            setDurMs(nextDurMs);
-          }
-        },
-        reset() {
-          scrubbingRef.current = false;
-          setScrubbing(false);
-          setPosMs(0);
-          setDurMs(0);
-          setShowSpeeds(false);
-          setShowVolume(false);
-        },
-      }),
-      [],
-    );
-
-    const maxDuration = Math.max(durMs || initialDurationMs || 0, 1);
-    const displayMs = scrubbing ? scrubMs : Math.min(posMs, maxDuration);
-    const currentResizeMeta =
-      RESIZE_MODES.find((item) => item.key === resizeMode) || RESIZE_MODES[0];
-
-    const statusBadge = !loaded
-      ? 'LOADING'
-      : buffering
-        ? 'BUFFERING'
-        : connectionState !== 'connected'
-          ? 'RECONNECTING'
-          : synchronizing
-            ? 'SYNCING'
-            : paused
-              ? playbackStatus === 'ended'
-                ? 'ENDED'
-                : 'PAUSED'
-              : 'LIVE';
-
-    return (
-      <Pressable
-        onPress={onBackgroundTap}
-        style={[styles.overlayBackdrop, fullscreen && styles.overlayBackdropFullscreen]}
-      >
-        {/* Top Bar */}
-        <View style={[styles.overlayTop, fullscreen && styles.overlayTopFullscreen]}>
-          <View style={styles.overlayTopLeft}>
-            {fullscreen ? (
-              <Pressable
-                onPress={() => onToggleFullscreen?.(false)}
-                accessibilityRole="button"
-                accessibilityLabel="Exit fullscreen"
-                hitSlop={10}
-                style={({ pressed }) => [
-                  styles.overlayIconBtn,
-                  pressed && styles.pressedBtn,
-                ]}
-              >
-                <Icon name="arrowLeft" size={18} color={colors.offWhite} />
-              </Pressable>
-            ) : null}
-            <View style={{ flex: 1, minWidth: 0 }}>
-              {fullscreen && title ? (
-                <AppText variant="label" weight="800" numberOfLines={1}>
-                  {title}
-                </AppText>
-              ) : null}
-              <View style={styles.overlayStatusRow}>
-                <View style={styles.statusChip}>
-                  <View
-                    style={[
-                      styles.statusDot,
-                      paused || buffering || !loaded ? styles.statusDotIdle : null,
-                    ]}
-                  />
-                  <AppText variant="micro" color={colors.offWhite}>
-                    {statusBadge}
-                  </AppText>
-                </View>
-                {!isHost ? (
-                  <View style={styles.hostSyncTag}>
-                    <Icon name="lock" size={10} color={colors.yellow} />
-                    <AppText variant="micro" color={colors.yellow}>
-                      HOST SYNC
-                    </AppText>
-                  </View>
-                ) : null}
-              </View>
-            </View>
-          </View>
-
-          <View style={styles.overlayTopRight}>
-            <Pressable
-              onPress={() => {
-                onResetHideTimer?.();
-                onCycleResizeMode?.();
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`Aspect ratio ${currentResizeMeta.label}`}
-              hitSlop={6}
-              style={({ pressed }) => [
-                styles.overlayPillBtn,
-                pressed && styles.pressedBtn,
-              ]}
-            >
-              <AppText variant="micro" color={colors.offWhite}>
-                {currentResizeMeta.label}
-              </AppText>
-            </Pressable>
-
-            <Pressable
-              onPress={() => {
-                onResetHideTimer?.();
-                setShowVolume(false);
-                if (!isHost) {
-                  onGuestBlocked?.('Only the host controls playback speed');
-                  return;
-                }
-                setShowSpeeds((prev) => !prev);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={`Playback speed ${rate}x`}
-              hitSlop={6}
-              style={({ pressed }) => [
-                styles.overlayPillBtn,
-                showSpeeds && styles.overlayPillBtnActive,
-                pressed && styles.pressedBtn,
-              ]}
-            >
-              <AppText
-                variant="micro"
-                color={showSpeeds ? colors.black : colors.offWhite}
-              >
-                {rate}×
-              </AppText>
-            </Pressable>
-
-            <Pressable
-              onPress={() => {
-                onResetHideTimer?.();
-                setShowSpeeds(false);
-                onToggleMute?.();
-              }}
-              onLongPress={() => {
-                onResetHideTimer?.();
-                setShowSpeeds(false);
-                setShowVolume((prev) => !prev);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={muted ? 'Unmute audio' : 'Mute audio'}
-              hitSlop={6}
-              style={({ pressed }) => [
-                styles.overlayIconBtn,
-                pressed && styles.pressedBtn,
-              ]}
-            >
-              <Icon
-                name={muted || volume <= 0 ? 'volumeOff' : 'volume'}
-                size={16}
-                color={muted || volume <= 0 ? colors.orange : colors.offWhite}
-              />
-            </Pressable>
-
-            <Pressable
-              onPress={() => {
-                onResetHideTimer?.();
-                setShowSpeeds(false);
-                setShowVolume((prev) => !prev);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel="Adjust volume"
-              hitSlop={6}
-              style={({ pressed }) => [
-                styles.overlayPillBtn,
-                showVolume && styles.overlayPillBtnActive,
-                pressed && styles.pressedBtn,
-              ]}
-            >
-              <AppText
-                variant="micro"
-                color={showVolume ? colors.black : colors.textMuted}
-              >
-                {muted ? '0%' : `${Math.round(volume * 100)}%`}
-              </AppText>
-            </Pressable>
-          </View>
-        </View>
-
-        {/* Optional Popovers (Speed / Volume) */}
-        {showSpeeds ? (
-          <Pressable
-            onPress={(e) => e.stopPropagation()}
-            style={styles.inlinePopover}
-          >
-            {SPEED_OPTIONS.map((opt) => {
-              const active = Math.abs(rate - opt) < 0.01;
-              return (
-                <Pressable
-                  key={opt}
-                  accessibilityRole="button"
-                  accessibilityLabel={`Speed ${opt}x`}
-                  onPress={() => {
-                    onResetHideTimer?.();
-                    onSelectRate?.(opt);
-                    setShowSpeeds(false);
-                  }}
-                  style={[styles.popoverChip, active && styles.popoverChipActive]}
-                >
-                  <AppText
-                    variant="micro"
-                    color={active ? colors.black : colors.offWhite}
-                  >
-                    {opt}×
-                  </AppText>
-                </Pressable>
-              );
-            })}
-          </Pressable>
-        ) : null}
-
-        {showVolume ? (
-          <Pressable
-            onPress={(e) => e.stopPropagation()}
-            style={styles.inlineVolumePopover}
-          >
-            <Icon
-              name={muted || volume <= 0 ? 'volumeOff' : 'volume'}
-              size={15}
-              color={colors.offWhite}
-            />
-            <Slider
-              style={styles.volumeSlider}
-              minimumValue={0}
-              maximumValue={1}
-              step={0.05}
-              value={muted ? 0 : volume}
-              minimumTrackTintColor={colors.orange}
-              maximumTrackTintColor={colors.borderStrong}
-              thumbTintColor={colors.yellow}
-              onValueChange={(val) => {
-                onResetHideTimer?.();
-                onChangeVolume?.(val);
-              }}
-              accessibilityLabel="Volume level"
-            />
-            <AppText variant="micro" color={colors.offWhite} style={{ width: 34, textAlign: 'right' }}>
-              {muted ? '0%' : `${Math.round(volume * 100)}%`}
-            </AppText>
-          </Pressable>
-        ) : null}
-
-        {/* Center Transport Controls */}
-        <View style={styles.overlayCenter}>
-          <Pressable
-            onPress={() => {
-              onResetHideTimer?.();
-              onSkip?.(-10000);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Seek back 10 seconds"
-            hitSlop={10}
-            style={({ pressed }) => [
-              styles.centerSmallBtn,
-              !isHost && styles.centerBtnLocked,
-              pressed && styles.pressedBtn,
-            ]}
-          >
-            <Icon name="skipBack" size={18} color={colors.offWhite} />
-            <AppText variant="micro" color={colors.textMuted} style={styles.skipBadge}>
-              10
-            </AppText>
-          </Pressable>
-
-          <Pressable
-            onPress={() => {
-              onResetHideTimer?.();
-              onTogglePlayPause?.();
-            }}
-            accessibilityRole="button"
-            accessibilityLabel={paused ? 'Play video' : 'Pause video'}
-            hitSlop={8}
-            style={({ pressed }) => [
-              styles.centerPlayBtn,
-              !isHost && styles.centerBtnLocked,
-              pressed && { transform: [{ scale: 0.94 }] },
-            ]}
-          >
-            {buffering || !loaded ? (
-              <ActivityIndicator color={colors.black} size="small" />
-            ) : (
-              <Icon
-                name={paused ? 'play' : 'pause'}
-                size={24}
-                color={colors.black}
-              />
-            )}
-          </Pressable>
-
-          <Pressable
-            onPress={() => {
-              onResetHideTimer?.();
-              onSkip?.(10000);
-            }}
-            accessibilityRole="button"
-            accessibilityLabel="Seek forward 10 seconds"
-            hitSlop={10}
-            style={({ pressed }) => [
-              styles.centerSmallBtn,
-              !isHost && styles.centerBtnLocked,
-              pressed && styles.pressedBtn,
-            ]}
-          >
-            <Icon name="skipForward" size={18} color={colors.offWhite} />
-            <AppText variant="micro" color={colors.textMuted} style={styles.skipBadge}>
-              10
-            </AppText>
-          </Pressable>
-        </View>
-
-        {/* Bottom Scrubber & Time + Fullscreen */}
-        <Pressable
-          onPress={(e) => e.stopPropagation()}
-          style={[styles.overlayBottom, fullscreen && styles.overlayBottomFullscreen]}
-        >
-          <View style={styles.scrubRow}>
-            <AppText variant="micro" color={colors.offWhite} style={styles.timeText}>
-              {formatDuration(displayMs)}
-            </AppText>
-            <Slider
-              style={styles.overlaySlider}
-              minimumValue={0}
-              maximumValue={maxDuration}
-              value={displayMs}
-              disabled={!isHost}
-              minimumTrackTintColor={colors.orange}
-              maximumTrackTintColor="rgba(241,243,245,0.28)"
-              thumbTintColor={isHost ? colors.yellow : colors.textFaint}
-              onSlidingStart={() => {
-                if (!isHost) return;
-                onResetHideTimer?.();
-                scrubbingRef.current = true;
-                setScrubbing(true);
-                setScrubMs(posMs);
-              }}
-              onValueChange={(val) => {
-                if (!isHost) return;
-                setScrubMs(val);
-              }}
-              onSlidingComplete={(val) => {
-                scrubbingRef.current = false;
-                setScrubbing(false);
-                if (!isHost) {
-                  onGuestBlocked?.('Only the host can seek');
-                  return;
-                }
-                const target = Math.round(val);
-                setPosMs(target);
-                onResetHideTimer?.();
-                onSeekCommit?.(target);
-              }}
-              accessibilityLabel="Video progress scrubber"
-            />
-            <AppText variant="micro" color={colors.textMuted} style={styles.timeText}>
-              {formatDuration(durMs || initialDurationMs)}
-            </AppText>
-            <Pressable
-              onPress={() => {
-                onResetHideTimer?.();
-                onToggleFullscreen?.(!fullscreen);
-              }}
-              accessibilityRole="button"
-              accessibilityLabel={fullscreen ? 'Exit fullscreen' : 'Play video fullscreen'}
-              hitSlop={10}
-              style={({ pressed }) => [
-                styles.fullscreenToggleBtn,
-                pressed && styles.pressedBtn,
-              ]}
-            >
-              <Icon
-                name={fullscreen ? 'minimize' : 'maximize'}
-                size={17}
-                color={colors.offWhite}
-              />
-            </Pressable>
-          </View>
-        </Pressable>
-      </Pressable>
-    );
-  }),
-);
 
 const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
   {
@@ -515,6 +72,10 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     onGuestControlBlocked,
     reduceMotion = false,
     connectionState = 'connected',
+    trackSubtitle = '',
+    hasQueueNavigation = false,
+    onStepTrack,
+    onOpenQueue,
   },
   ref,
 ) {
@@ -557,7 +118,9 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
   const playbackRef = useRef(playback);
   const mediaRef = useRef(media);
   const pausedRef = useRef(paused);
+  const rateRef = useRef(rate);
   const volumeRef = useRef(volume);
+  const authStateRef = useRef(authState);
   const pulse = useRef(new Animated.Value(0.4)).current;
   const progressAnim = useRef(new Animated.Value(0)).current;
 
@@ -577,7 +140,9 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
   playbackRef.current = playback;
   mediaRef.current = media;
   pausedRef.current = paused;
+  rateRef.current = rate;
   volumeRef.current = volume;
+  authStateRef.current = authState;
 
   const refreshingStreamRef = useRef(false);
   const streamRetryRef = useRef(false);
@@ -819,8 +384,18 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
       if (event.type !== 'session:refreshed' && event.type !== 'session:updated') {
         return;
       }
-      if (mediaRef.current?.source !== 'upload') return;
-      loadMediaHeaders(mediaRef.current.id, false).catch(() => {});
+      const activeMedia = mediaRef.current;
+      if (activeMedia?.source !== 'upload') return;
+      // Avoid recreating the active native ExoPlayer source while it is healthy
+      // and playing; token expiry during range reads still recovers in onVideoError.
+      if (
+        loadedRef.current &&
+        authStateRef.current?.mediaId === activeMedia.id &&
+        authStateRef.current?.authHeader
+      ) {
+        return;
+      }
+      loadMediaHeaders(activeMedia.id, false).catch(() => {});
     });
 
     return unsubscribe;
@@ -964,22 +539,28 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
       });
 
       if (force) {
-        if (Math.abs(currentMs - targetMs) >= 300) {
-          seekTo(targetMs, 180, { authoritative: true });
+        if (Math.abs(currentMs - targetMs) >= 350) {
+          seekTo(targetMs, 220, { authoritative: true });
         }
-        setRate(currentPlayback?.rate || 1);
+        const nextBaseRate = currentPlayback?.rate || 1;
+        if (Math.abs(rateRef.current - nextBaseRate) >= 0.01) {
+          setRate(nextBaseRate);
+        }
         setSynchronizing(false);
         return;
       }
 
       if (correction.type === 'seek') {
-        if (Date.now() - lastDriftSeekRef.current < 2500) return;
+        if (Date.now() - lastDriftSeekRef.current < 3500) return;
         logDiag('sync', 'driftHardSeek', {
           driftMs: Math.round(correction.driftMs),
           targetMs: Math.round(targetMs),
         });
-        seekTo(targetMs, 220);
-        setRate(currentPlayback?.rate || 1);
+        seekTo(targetMs, 250);
+        const nextBaseRate = currentPlayback?.rate || 1;
+        if (Math.abs(rateRef.current - nextBaseRate) >= 0.01) {
+          setRate(nextBaseRate);
+        }
         setSynchronizing(true);
         return;
       }
@@ -989,13 +570,18 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
         currentPlayback?.status === 'playing' &&
         !isHost
       ) {
-        setRate(correction.rate);
+        if (Math.abs(correction.rate - rateRef.current) >= 0.025) {
+          setRate(correction.rate);
+        }
         setSynchronizing(true);
         return;
       }
 
       setSynchronizing(false);
-      setRate(currentPlayback?.rate || 1);
+      const nextBaseRate = currentPlayback?.rate || 1;
+      if (Math.abs(rateRef.current - nextBaseRate) >= 0.015) {
+        setRate(nextBaseRate);
+      }
     },
     [isCompanion, isHost, seekTo],
   );
@@ -1009,6 +595,7 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
   const pbUpdatedAt = playback?.updatedAt || null;
   const pbStartAt = Number(playback?.startAtServerMs) || 0;
   const pbSequence = playback?.sequence ?? null;
+  const pbLastAction = playback?.lastAction || null;
 
   useEffect(() => {
     if (!pbMediaId || !mediaId || !loaded || isCompanion) {
@@ -1082,11 +669,22 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
 
       clearScheduledStart();
       setPaused(false);
-      if (isInitialOrTransition || anchorJumpMs >= 700) {
+
+      // Routine host position heartbeats MUST NEVER self-seek the playing host
+      // or flush ExoPlayer forward HTTP buffers due to WAN RTT jitter.
+      if (isHost && !isInitialOrTransition && pbLastAction === 'heartbeat') {
+        if (Math.abs(rateRef.current - pbRate) >= 0.01) {
+          setRate(pbRate);
+        }
+        return;
+      }
+
+      const explicitSeek = pbLastAction === 'seek' || pbLastAction === 'setMedia';
+      if (isInitialOrTransition || (isHost ? explicitSeek : explicitSeek || anchorJumpMs >= 1600)) {
         applyExpectedPosition(true);
       } else if (!isHost) {
         applyExpectedPosition(false);
-      } else if (Math.abs(rate - pbRate) >= 0.01) {
+      } else if (Math.abs(rateRef.current - pbRate) >= 0.01) {
         setRate(pbRate);
       }
       return;
@@ -1111,6 +709,7 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     mediaId,
     pbComputedMs,
     pbDurationMs,
+    pbLastAction,
     pbMediaId,
     pbPositionMs,
     pbRate,
@@ -1118,7 +717,6 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
     pbStartAt,
     pbStatus,
     pbUpdatedAt,
-    rate,
     seekTo,
   ]);
 
@@ -1129,7 +727,7 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
 
     const timer = setInterval(
       () => applyExpectedPosition(false),
-      synchronizing ? 1200 : 3000,
+      synchronizing ? 2000 : 4000,
     );
 
     return () => clearInterval(timer);
@@ -1715,6 +1313,7 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
           <VideoControlsOverlay
             ref={overlayRef}
             title={media.title}
+            subtitle={trackSubtitle}
             fullscreen={fullscreen}
             isHost={isHost}
             paused={paused}
@@ -1728,6 +1327,9 @@ const SyncedMediaPlayer = forwardRef(function SyncedMediaPlayer(
             muted={muted}
             resizeMode={resizeMode}
             initialDurationMs={pbDurationMs || mediaDurationMs}
+            hasQueueNavigation={hasQueueNavigation}
+            onStepTrack={onStepTrack}
+            onOpenQueue={onOpenQueue}
             onTogglePlayPause={handleTogglePlayPause}
             onSkip={handleSkip}
             onSeekCommit={handleSeekCommit}
@@ -1945,224 +1547,6 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(0,0,0,0.34)',
     alignItems: 'center',
     justifyContent: 'center',
-  },
-
-  overlayBackdrop: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: 'rgba(0,0,0,0.34)',
-    justifyContent: 'space-between',
-    padding: 10,
-  },
-
-  overlayBackdropFullscreen: {
-    paddingHorizontal: 22,
-    paddingVertical: 16,
-  },
-
-  overlayTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-
-  overlayTopFullscreen: {
-    paddingTop: 4,
-  },
-
-  overlayTopLeft: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    minWidth: 0,
-  },
-
-  overlayStatusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-
-  statusChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    backgroundColor: 'rgba(0,0,0,0.68)',
-    borderWidth: 1,
-    borderColor: 'rgba(241,243,245,0.16)',
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-
-  statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: colors.orange,
-  },
-
-  statusDotIdle: {
-    backgroundColor: colors.yellow,
-  },
-
-  hostSyncTag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    backgroundColor: 'rgba(0,0,0,0.68)',
-    borderRadius: 999,
-    paddingHorizontal: 7,
-    paddingVertical: 4,
-  },
-
-  overlayTopRight: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-
-  overlayIconBtn: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: 'rgba(0,0,0,0.68)',
-    borderWidth: 1,
-    borderColor: 'rgba(241,243,245,0.16)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  overlayPillBtn: {
-    minHeight: 32,
-    paddingHorizontal: 9,
-    borderRadius: 16,
-    backgroundColor: 'rgba(0,0,0,0.68)',
-    borderWidth: 1,
-    borderColor: 'rgba(241,243,245,0.16)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  overlayPillBtnActive: {
-    backgroundColor: colors.yellow,
-    borderColor: colors.yellow,
-  },
-
-  inlinePopover: {
-    alignSelf: 'flex-end',
-    flexDirection: 'row',
-    gap: 6,
-    backgroundColor: 'rgba(12,12,14,0.92)',
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.md,
-    padding: 6,
-  },
-
-  inlineVolumePopover: {
-    alignSelf: 'flex-end',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-    backgroundColor: 'rgba(12,12,14,0.92)',
-    borderWidth: 1,
-    borderColor: colors.borderStrong,
-    borderRadius: radius.md,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    width: 210,
-  },
-
-  volumeSlider: {
-    flex: 1,
-    height: 30,
-  },
-
-  popoverChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 6,
-    borderRadius: 10,
-    backgroundColor: 'rgba(241,243,245,0.08)',
-  },
-
-  popoverChipActive: {
-    backgroundColor: colors.orange,
-  },
-
-  overlayCenter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 24,
-  },
-
-  centerSmallBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: 'rgba(0,0,0,0.66)',
-    borderWidth: 1,
-    borderColor: 'rgba(241,243,245,0.18)',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  centerPlayBtn: {
-    width: 56,
-    height: 56,
-    borderRadius: 28,
-    backgroundColor: colors.orange,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-
-  centerBtnLocked: {
-    opacity: 0.65,
-  },
-
-  skipBadge: {
-    position: 'absolute',
-    bottom: 2,
-    fontSize: 8,
-  },
-
-  overlayBottom: {
-    backgroundColor: 'rgba(0,0,0,0.52)',
-    borderRadius: radius.md,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-  },
-
-  overlayBottomFullscreen: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-  },
-
-  scrubRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-
-  overlaySlider: {
-    flex: 1,
-    height: 30,
-  },
-
-  timeText: {
-    minWidth: 38,
-    textAlign: 'center',
-  },
-
-  fullscreenToggleBtn: {
-    width: 36,
-    height: 36,
-    borderRadius: 18,
-    alignItems: 'center',
-    justifyContent: 'center',
-    backgroundColor: 'rgba(241,243,245,0.10)',
   },
 
   floatingFullscreenBtn: {

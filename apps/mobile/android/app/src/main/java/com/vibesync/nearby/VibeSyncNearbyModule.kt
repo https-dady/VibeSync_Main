@@ -326,6 +326,24 @@ class VibeSyncNearbyModule(private val reactContext: ReactApplicationContext) :
   }
 
   @ReactMethod
+  fun clearMediaQueue(promise: Promise) {
+    val active = host
+    if (active == null) {
+      promise.reject("E_NO_LOCAL_SESSION", "There is no active nearby host session.")
+      return
+    }
+    try {
+      val removedCount = active.clearRemainingMedia()
+      val result = sessionEnvelope(active).apply {
+        putInt("removedCount", removedCount)
+      }
+      promise.resolve(result)
+    } catch (error: Exception) {
+      promise.reject("E_NEARBY_MEDIA", error.message ?: "Could not clear queued tracks.", error)
+    }
+  }
+
+  @ReactMethod
   fun updatePlayback(playback: ReadableMap, promise: Promise) {
     val active = host
     if (active == null) {
@@ -787,7 +805,13 @@ promise.resolve(result)
             return
           }
         }
-        connectForPayload(result.device)
+        val device = result.device
+        val address = device.address ?: return
+        mainHandler.postDelayed({
+          if (scanning && generation == scanGeneration && !seenPeers.containsKey(address)) {
+            connectForPayload(device)
+          }
+        }, 600)
       }
 
       override fun onScanFailed(errorCode: Int) {
@@ -1264,6 +1288,29 @@ promise.resolve(result)
         playback.updatedAt = serverNow()
         revision += 1
         return true
+      }
+    }
+
+    fun clearRemainingMedia(): Int {
+      synchronized(members) {
+        if (queue.size <= 1) return 0
+        val current = queue.getOrNull(activeMediaIndex) ?: queue.firstOrNull() ?: return 0
+        var removed = 0
+        val iterator = queue.iterator()
+        while (iterator.hasNext()) {
+          val item = iterator.next()
+          if (item.id != current.id) {
+            iterator.remove()
+            removed += 1
+            try {
+              if (item.file.exists()) item.file.delete()
+            } catch (_: Exception) {
+            }
+          }
+        }
+        activeMediaIndex = 0
+        if (removed > 0) revision += 1
+        return removed
       }
     }
 

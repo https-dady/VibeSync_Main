@@ -91,7 +91,7 @@ const styles = StyleSheet.create({
     right: spacing.lg,
     minHeight: 50,
     borderRadius: radius.md,
-    backgroundColor: colors.raised,
+    backgroundColor: colors.modalCard,
     borderWidth: 1,
     borderColor: colors.borderStrong,
     flexDirection: 'row',

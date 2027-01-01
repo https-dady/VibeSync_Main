@@ -8,6 +8,8 @@ import React, {
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
+  NativeModules,
   Platform,
   Pressable,
   ScrollView,
@@ -16,6 +18,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import Slider from '@react-native-community/slider';
 import Video from 'react-native-video';
 import { useFocusEffect } from '@react-navigation/native';
 import { colors, radius, spacing, typography } from '../theme';
@@ -29,13 +32,19 @@ import Icon, { Dot, Waveform } from '../components/Icon';
 import Input from '../components/Input';
 import LocalMediaBrowser from '../components/LocalMediaBrowser';
 import PlaybackScrubber from '../components/PlaybackScrubber';
+import QRShareCard from '../components/QRShareCard';
 import SegmentedControl from '../components/SegmentedControl';
 import Sheet from '../components/Sheet';
+import VideoControlsOverlay, {
+  RESIZE_MODES,
+  SPEED_OPTIONS,
+} from '../components/VideoControlsOverlay';
 import { useToast } from '../components/Toast';
 import { useAuth } from '../context/AuthContext';
 import { useRoom } from '../context/RoomContext';
 import {
   addMediaItems,
+  clearMediaQueue,
   expectedNearbyPosition,
   fetchNearbyInfo,
   fetchNearbySession,
@@ -71,6 +80,11 @@ import {
 import { ClockSync } from '../sync/ClockSync';
 import { decideCorrection } from '../sync/PlaybackSync';
 import { formatBytes, formatClockTime, readableFileName } from '../utils/format';
+import {
+  createNearbyRoomQr,
+  parseRoomQrPayload,
+  scanRoomQrCode,
+} from '../utils/qrPayloads';
 
 function ConnectionRow({ icon, label, value, tone = 'default' }) {
   return (
@@ -121,6 +135,17 @@ export default function NearbyScreen({ navigation, route }) {
   const [playerPaused, setPlayerPaused] = useState(true);
   const [playbackRate, setPlaybackRate] = useState(1);
   const [playerState, setPlayerState] = useState('Loading');
+  const [playerLoaded, setPlayerLoaded] = useState(false);
+  const [isBuffering, setIsBuffering] = useState(false);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [resizeMode, setResizeMode] = useState('contain');
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [controlsVisible, setControlsVisible] = useState(true);
+  const [inlinePopover, setInlinePopover] = useState(null);
+  const [qrSheetOpen, setQrSheetOpen] = useState(false);
+  const [scanningQr, setScanningQr] = useState(false);
+  const [probingPeer, setProbingPeer] = useState(false);
   const [chatText, setChatText] = useState('');
   const [sending, setSending] = useState(false);
   const [pendingMessage, setPendingMessage] = useState(null);
@@ -130,6 +155,11 @@ export default function NearbyScreen({ navigation, route }) {
   const [leaving, setLeaving] = useState(false);
   const playerRef = useRef(null);
   const scrubberRef = useRef(null);
+  const overlayRef = useRef(null);
+  const hideControlsTimer = useRef(null);
+  const playbackRateRef = useRef(1);
+  playbackRateRef.current = playbackRate;
+  const mediaNative = NativeModules.VibeSyncMedia || null;
   const durationRef = useRef(0);
   const clockOffsetRef = useRef(0);
   clockOffsetRef.current = clockOffset;
@@ -187,15 +217,19 @@ export default function NearbyScreen({ navigation, route }) {
   useEffect(() => {
     const offFound = subscribePeerFound((peer) => {
       if (!peer?.baseUrl) return;
-      const prior = peersRef.current.get(peer.id || `${peer.baseUrl}-${peer.code || ''}`);
+      const peerKey = peer.code
+        ? `code:${String(peer.code).toUpperCase()}`
+        : peer.id || `${peer.baseUrl}-${peer.code || ''}`;
+      const prior = peersRef.current.get(peerKey);
       const next = {
         ...prior,
         ...peer,
-        id: peer.id || `${peer.baseUrl}-${peer.code || ''}`,
+        id: peer.id || peerKey,
+        peerKey,
         baseUrl: peer.baseUrl || `http://${peer.address}:${peer.port}`,
         lastSeen: Date.now(),
       };
-      peersRef.current.set(next.id, next);
+      peersRef.current.set(peerKey, next);
       setPeers([...peersRef.current.values()]);
       const active = guestRef.current;
       if (roleRef.current === 'guest' && active?.recoveryKey && active.code === next.code &&
@@ -211,22 +245,32 @@ export default function NearbyScreen({ navigation, route }) {
           }
         }).catch(() => {}).finally(() => { recoveryProofRef.current = false; });
       }
-      if (!previewPendingRef.current.has(next.id) && previewPendingRef.current.size < 4 &&
-          !peersRef.current.get(next.id)?.name) {
-        previewPendingRef.current.add(next.id);
+      if (!previewPendingRef.current.has(peerKey) && previewPendingRef.current.size < 4 &&
+          !peersRef.current.get(peerKey)?.name) {
+        previewPendingRef.current.add(peerKey);
         fetchNearbyInfo(next.baseUrl).then((info) => {
-          const current = peersRef.current.get(next.id);
-          if (current && info.code === current.code) {
-            peersRef.current.set(next.id, { ...current, ...info, id: next.id });
+          const current = peersRef.current.get(peerKey);
+          if (current && (!current.code || info.code === current.code)) {
+            peersRef.current.set(peerKey, { ...current, ...info, id: current.id, peerKey });
             setPeers([...peersRef.current.values()]);
           }
-        }).catch(() => {}).finally(() => previewPendingRef.current.delete(next.id));
+        }).catch(() => {}).finally(() => previewPendingRef.current.delete(peerKey));
       }
     });
     const offLost = subscribePeerLost((peer) => {
-      if (!peer?.id) return;
-      peersRef.current.delete(peer.id);
-      setPeers([...peersRef.current.values()]);
+      if (!peer?.id && !peer?.code) return;
+      const codeKey = peer.code ? `code:${String(peer.code).toUpperCase()}` : null;
+      let removed = false;
+      if (codeKey && peersRef.current.has(codeKey)) {
+        const existing = peersRef.current.get(codeKey);
+        if (!peer.id || existing?.id === peer.id) {
+          peersRef.current.delete(codeKey);
+          removed = true;
+        }
+      } else if (peer.id && peersRef.current.delete(peer.id)) {
+        removed = true;
+      }
+      if (removed) setPeers([...peersRef.current.values()]);
     });
     const offState = subscribeScanState((state) => {
       setScanning(Boolean(state?.scanning));
@@ -389,6 +433,8 @@ export default function NearbyScreen({ navigation, route }) {
       untilStart > 0 ? setTimeout(() => setPlayerPaused(false), untilStart) : null;
 
     if (role === 'host') {
+      const targetRate = Number(syncPlaybackRate) || 1;
+      setPlaybackRate(targetRate);
       setPlayerState(
         untilStart > 0
           ? 'Synchronizing'
@@ -404,6 +450,7 @@ export default function NearbyScreen({ navigation, route }) {
         const anchorPos = Number(syncPlaybackPosMs) || 0;
         guestPositionRef.current = anchorPos;
         scrubberRef.current?.setPosition(anchorPos);
+        overlayRef.current?.setProgress(anchorPos, durationRef.current || undefined);
       }
     } else if (role === 'guest') {
       const expected = expectedNearbyPosition(playbackSnapshot, Date.now(), offset);
@@ -434,10 +481,12 @@ export default function NearbyScreen({ navigation, route }) {
         playerRef.current?.seek(expected / 1000);
         guestPositionRef.current = expected;
         scrubberRef.current?.setPosition(expected);
+        overlayRef.current?.setProgress(expected, durationRef.current || undefined);
         lastCorrectionRef.current = Date.now();
       }
       if (syncPlaybackStatus !== 'playing') {
         scrubberRef.current?.setPosition(expected);
+        overlayRef.current?.setProgress(expected, durationRef.current || undefined);
       }
       setPlayerState(
         bufferingRef.current
@@ -455,6 +504,15 @@ export default function NearbyScreen({ navigation, route }) {
       if (startTimer) clearTimeout(startTimer);
     };
   }, [syncMediaId, syncPlaybackPosMs, syncPlaybackRate, syncPlaybackStatus, syncPlaybackUpdatedAt, role]);
+
+  useEffect(() => {
+    if (!syncMediaId) return;
+    const nextDur = Number(sessionRef.current?.media?.durationMs) || 0;
+    durationRef.current = nextDur;
+    scrubberRef.current?.setDuration(nextDur);
+    overlayRef.current?.reset();
+    if (nextDur > 0) overlayRef.current?.setProgress(0, nextDur);
+  }, [syncMediaId]);
 
   const updateOfflineSetupQueue = useCallback((nextItems) => {
     setMediaQueue(nextItems);
@@ -531,13 +589,39 @@ export default function NearbyScreen({ navigation, route }) {
     }
   };
 
+  const handleAddFilesSystemPickerActive = async () => {
+    try {
+      const result = await pickMultipleMediaFiles();
+      if (result.canceled) return;
+      if (result.invalidFiles?.length > 0) {
+        showToast(
+          `Skipped ${result.invalidFiles.length} empty or invalid file(s)`,
+          'default',
+        );
+      }
+      if (!result.items?.length) {
+        showToast('No supported audio or video files selected.', 'error');
+        return;
+      }
+      await handleAddActiveQueueMedia(result.items);
+    } catch (caught) {
+      showToast(caught?.message || 'Could not pick media files', 'error');
+    }
+  };
+
   const handleSelectTrack = async (itemId) => {
     if (role !== 'host') return;
     try {
+      playerLoadedRef.current = false;
+      setPlayerLoaded(false);
+      setIsBuffering(false);
+      durationRef.current = 0;
+      overlayRef.current?.reset();
+      scrubberRef.current?.setDuration(0);
+      scrubberRef.current?.setPosition(0);
       const res = await selectMediaItem(itemId, { autoplay: !playerPaused });
       if (res?.session) setSession(res.session);
       guestPositionRef.current = 0;
-      scrubberRef.current?.setPosition(0);
       setQueueSheetOpen(false);
     } catch (caught) {
       showToast(caught?.message || 'Could not switch track', 'error');
@@ -562,6 +646,23 @@ export default function NearbyScreen({ navigation, route }) {
       if (res?.session) setSession(res.session);
     } catch (caught) {
       showToast(caught?.message || 'At least one track must remain queued', 'error');
+    }
+  };
+
+  const handleClearRemainingQueue = async () => {
+    if (role !== 'host') return;
+    try {
+      const res = await clearMediaQueue();
+      if (res?.session) {
+        const keepIds = new Set((res.session.queue || []).map((entry) => entry.id));
+        for (const key of hostMediaUrisRef.current.keys()) {
+          if (!keepIds.has(key)) hostMediaUrisRef.current.delete(key);
+        }
+        setSession(res.session);
+      }
+      showToast('Cleared upcoming tracks without interrupting playback.', 'success');
+    } catch (caught) {
+      showToast(caught?.message || 'Could not clear upcoming tracks', 'error');
     }
   };
 
@@ -658,14 +759,15 @@ export default function NearbyScreen({ navigation, route }) {
     setScanning(false);
   };
 
-  const submitJoin = async (target) => {
+  const submitJoin = async (target, overrideName) => {
     if (joining) return;
     const baseUrl = target?.baseUrl || manualAddress.trim();
+    const resolvedName = String(overrideName ?? joinName ?? '').trim();
     if (!baseUrl) {
       setManualError('Enter the host address shown on their screen.');
       return;
     }
-    if (joinName.trim().length < 2) {
+    if (resolvedName.length < 2) {
       setManualError('Enter the name other listeners should see.');
       return;
     }
@@ -674,7 +776,7 @@ export default function NearbyScreen({ navigation, route }) {
     setSetupError('');
     try {
       const normalized = normalizeNearbyAddress(baseUrl);
-      const result = await joinNearbyRoom(normalized, joinName.trim(), target?.code || manualCode);
+      const result = await joinNearbyRoom(normalized, resolvedName, target?.code || manualCode);
       setRole('guest');
       setConnection({
         baseUrl: normalized,
@@ -687,11 +789,14 @@ export default function NearbyScreen({ navigation, route }) {
       clockRef.current.reset();
       recoveryRef.current = { attempts: 0, nextAt: 0 };
       playerLoadedRef.current = false;
+      setPlayerLoaded(false);
+      setIsBuffering(false);
       setPlayerState('Loading');
       setClockOffset(Number(result.serverNow || Date.now()) - Date.now());
       const startPos = Number(result.session?.playback?.positionMs) || 0;
       guestPositionRef.current = startPos;
       scrubberRef.current?.setPosition(startPos);
+      overlayRef.current?.setProgress(startPos, result.session?.media?.durationMs || undefined);
       setJoinTarget(null);
       setNotice('');
       await stopScan();
@@ -708,14 +813,101 @@ export default function NearbyScreen({ navigation, route }) {
     }
   };
 
-  const sendPlayback = async (status, nextPosition = guestPositionRef.current) => {
+  const handleSelectDiscoveredPeer = async (peer) => {
+    if (!peer || probingPeer || joining) return;
+    const effectiveName = (joinName.trim() || user?.name || 'Guest Listener').slice(0, 60);
+    setJoinName(effectiveName);
+    setJoinTarget(peer);
+    setManualError('');
+    setProbingPeer(true);
+    let verifiedTarget = peer;
+    try {
+      const normalized = normalizeNearbyAddress(peer.baseUrl);
+      const info = await fetchNearbyInfo(normalized);
+      verifiedTarget = {
+        ...peer,
+        ...info,
+        baseUrl: normalized,
+        code: info?.code || peer.code,
+      };
+      setJoinTarget(verifiedTarget);
+    } catch (caught) {
+      setProbingPeer(false);
+      setManualError(
+        caught?.message ||
+          'Host room did not answer over local Wi-Fi. Keep both phones on the same network or hotspot and retry.',
+      );
+      return;
+    }
+    setProbingPeer(false);
+    await submitJoin(verifiedTarget, effectiveName);
+  };
+
+  const applyScannedNearbyQr = async (parsed) => {
+    if (!parsed) return;
+    if (!parsed.valid) {
+      setManualError(parsed.message || 'Invalid QR code.');
+      showToast(parsed.message || 'Invalid QR code.', 'error');
+      return;
+    }
+    if (parsed.kind === 'online') {
+      showToast('Online room QR detected — opening online room join.', 'default');
+      navigation.navigate('JoinRoom', { roomCode: parsed.roomCode });
+      return;
+    }
+    if (session?.code && session.code === parsed.code) {
+      showToast(`Already connected to nearby room ${parsed.code}.`, 'default');
+      return;
+    }
+    setSetupTab('join');
+    setManualAddress(parsed.baseUrl);
+    setManualCode(parsed.code);
+    await handleSelectDiscoveredPeer({
+      id: `qr:${parsed.code}`,
+      code: parsed.code,
+      baseUrl: parsed.baseUrl,
+      name: parsed.name || `Nearby ${parsed.code}`,
+    });
+  };
+
+  const handleScanNearbyQr = async () => {
+    if (scanningQr) return;
+    setScanningQr(true);
+    setManualError('');
+    try {
+      const result = await scanRoomQrCode({
+        title: 'Scan Offline Nearby QR',
+        hint: 'Scan the QR code displayed inside the host’s Nearby room',
+      });
+      const parsed = parseRoomQrPayload(result?.rawValue);
+      await applyScannedNearbyQr(parsed);
+    } catch (caught) {
+      if (caught?.code === 'QR_CANCELLED') return;
+      const msg =
+        caught?.code === 'CAMERA_PERMISSION_DENIED'
+          ? 'Camera permission is required to scan Nearby QR codes.'
+          : caught?.message || 'Unable to scan Nearby QR code.';
+      setManualError(msg);
+      showToast(msg, 'error');
+    } finally {
+      setScanningQr(false);
+    }
+  };
+
+  const sendPlayback = async (
+    status,
+    nextPosition = guestPositionRef.current,
+    nextRate = playbackRateRef.current,
+  ) => {
     if (role !== 'host') return;
     const safePosition = Math.max(0, Math.round(nextPosition));
+    const safeRate = Number(nextRate) || 1;
     try {
-      await updatePlayback({ status, positionMs: safePosition, rate: 1,
+      await updatePlayback({ status, positionMs: safePosition, rate: safeRate,
         ...(status === 'playing' && playerPaused ? { startAt: Date.now() + clockOffsetRef.current + 650 } : {}) });
       guestPositionRef.current = safePosition;
       scrubberRef.current?.setPosition(safePosition);
+      overlayRef.current?.setProgress(safePosition, durationRef.current || undefined);
       await refreshHost();
     } catch (caught) {
       showToast(caught?.message || 'Could not update local playback', 'error');
@@ -752,14 +944,90 @@ export default function NearbyScreen({ navigation, route }) {
     seekTo(target);
   };
 
+  const handleSelectSpeed = (nextRate) => {
+    if (role !== 'host') {
+      showToast('Only the host controls playback speed', 'default');
+      return;
+    }
+    playbackRateRef.current = nextRate;
+    setPlaybackRate(nextRate);
+    sendPlayback(playerPaused ? 'paused' : 'playing', guestPositionRef.current, nextRate);
+  };
+
+  const resetHideTimer = useCallback(() => {
+    clearTimeout(hideControlsTimer.current);
+    if (!playerPaused && playerLoadedRef.current) {
+      hideControlsTimer.current = setTimeout(() => {
+        setControlsVisible(false);
+      }, 3800);
+    }
+  }, [playerPaused]);
+
+  const toggleFullscreen = useCallback(
+    (forceValue) => {
+      const next = typeof forceValue === 'boolean' ? forceValue : !isFullscreen;
+      setIsFullscreen(next);
+      setControlsVisible(true);
+      if (mediaNative?.setFullscreenMode) {
+        mediaNative.setFullscreenMode(next).catch(() => {});
+      }
+      resetHideTimer();
+    },
+    [isFullscreen, mediaNative, resetHideTimer],
+  );
+
+  useEffect(() => {
+    if (!isFullscreen) return undefined;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      toggleFullscreen(false);
+      return true;
+    });
+    return () => sub.remove();
+  }, [isFullscreen, toggleFullscreen]);
+
+  useEffect(() => {
+    navigation.setOptions?.({
+      tabBarStyle: isFullscreen ? { display: 'none' } : undefined,
+    });
+    return () => {
+      navigation.setOptions?.({ tabBarStyle: undefined });
+    };
+  }, [isFullscreen, navigation]);
+
+  useEffect(() => {
+    if (!session && isFullscreen) {
+      setIsFullscreen(false);
+      mediaNative?.setFullscreenMode?.(false).catch(() => {});
+    }
+  }, [isFullscreen, mediaNative, session]);
+
+  useEffect(
+    () => () => {
+      clearTimeout(hideControlsTimer.current);
+      mediaNative?.setFullscreenMode?.(false).catch(() => {});
+    },
+    [mediaNative],
+  );
+
+  useEffect(() => {
+    if (route.params?.nearbyQr) {
+      const qrPayload = route.params.nearbyQr;
+      navigation.setParams?.({ nearbyQr: undefined, autoJoinQr: undefined });
+      applyScannedNearbyQr(qrPayload);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [route.params?.nearbyQr]);
+
   const onProgress = (data) => {
     const currentMs = (Number(data.currentTime) || 0) * 1000;
     guestPositionRef.current = currentMs;
     scrubberRef.current?.setPosition(currentMs);
-    if (data.seekableDuration && data.seekableDuration * 1000 > durationRef.current) {
-      durationRef.current = data.seekableDuration * 1000;
-      scrubberRef.current?.setDuration(durationRef.current);
+    const durMs = data.seekableDuration ? data.seekableDuration * 1000 : durationRef.current;
+    if (data.seekableDuration && durMs > durationRef.current) {
+      durationRef.current = durMs;
+      scrubberRef.current?.setDuration(durMs);
     }
+    overlayRef.current?.setProgress(currentMs, durationRef.current || undefined);
     if (role === 'host' && session?.playback?.status === 'playing' && Date.now() + clockOffsetRef.current >= Number(session.playback.updatedAt)) {
       const now = Date.now();
       if (now - heartbeatRef.current > 1500) {
@@ -767,7 +1035,7 @@ export default function NearbyScreen({ navigation, route }) {
         updatePlayback({
           status: 'playing',
           positionMs: Math.round(currentMs),
-          rate: 1,
+          rate: playbackRateRef.current || 1,
         }).catch(() => {});
       }
     }
@@ -825,10 +1093,19 @@ export default function NearbyScreen({ navigation, route }) {
       setSession(null);
       setConnection(null);
       setPlayerPaused(true);
+      setPlaybackRate(1);
+      playbackRateRef.current = 1;
+      setPlayerLoaded(false);
+      setIsBuffering(false);
+      setIsFullscreen(false);
+      setInlinePopover(null);
+      setQrSheetOpen(false);
+      mediaNative?.setFullscreenMode?.(false).catch(() => {});
       guestPositionRef.current = 0;
       durationRef.current = 0;
       scrubberRef.current?.setPosition(0);
       scrubberRef.current?.setDuration(0);
+      overlayRef.current?.reset();
       setQueueSheetOpen(false);
       setChatText('');
       setPendingMessage(null);
@@ -889,11 +1166,14 @@ export default function NearbyScreen({ navigation, route }) {
   const handleMediaLoad = (data) => {
     playerLoadedRef.current = true;
     bufferingRef.current = false;
+    setPlayerLoaded(true);
+    setIsBuffering(false);
     setPlayerState(playerPaused ? 'Paused' : 'Playing');
     const loadedDurMs = (data?.duration || 0) * 1000;
     if (loadedDurMs > 0) {
       durationRef.current = loadedDurMs;
       scrubberRef.current?.setDuration(loadedDurMs);
+      overlayRef.current?.setProgress(guestPositionRef.current || 0, loadedDurMs);
     }
     if (role !== 'guest' || !sessionRef.current?.playback) return;
     const expected = expectedNearbyPosition(
@@ -906,13 +1186,17 @@ export default function NearbyScreen({ navigation, route }) {
       guestPositionRef.current = expected;
     }
     scrubberRef.current?.setPosition(expected);
+    overlayRef.current?.setProgress(expected, loadedDurMs || durationRef.current || undefined);
   };
-  const onBuffer = ({ isBuffering }) => {
-    bufferingRef.current = Boolean(isBuffering);
-    setPlayerState(isBuffering ? 'Buffering' : playerPaused ? 'Paused' : 'Playing');
+  const onBuffer = ({ isBuffering: nextBuffering }) => {
+    bufferingRef.current = Boolean(nextBuffering);
+    setIsBuffering(Boolean(nextBuffering));
+    setPlayerState(nextBuffering ? 'Buffering' : playerPaused ? 'Paused' : 'Playing');
   };
   const onMediaError = () => {
     playerLoadedRef.current = false;
+    setPlayerLoaded(false);
+    setIsBuffering(false);
     setPlayerState('Failed');
     setNotice('Media playback failed or file became unavailable.');
   };
@@ -928,28 +1212,172 @@ export default function NearbyScreen({ navigation, route }) {
   const mediaType = session?.media?.type || preferredType;
   const liveMembers = members.filter((member) => !member.isHost);
 
+  const stepResizeMode = () => {
+    const idx = RESIZE_MODES.findIndex((item) => item.key === resizeMode);
+    setResizeMode(RESIZE_MODES[(idx + 1) % RESIZE_MODES.length].key);
+  };
+
+  const renderVideoControls = () => {
+    if (controlsVisible) {
+      return (
+        <VideoControlsOverlay
+          ref={overlayRef}
+          title={session?.media?.title || 'Nearby media'}
+          subtitle={
+            queue.length > 1
+              ? `Queue · ${(session?.activeMediaIndex || 0) + 1}/${queue.length}`
+              : session?.name
+          }
+          fullscreen={isFullscreen}
+          isHost={isHost}
+          paused={playerPaused}
+          loaded={playerLoaded}
+          buffering={isBuffering}
+          synchronizing={playerState === 'Synchronizing'}
+          connectionState={notice ? 'reconnecting' : 'connected'}
+          playbackStatus={playback?.status}
+          rate={playbackRate}
+          volume={volume}
+          muted={muted}
+          resizeMode={resizeMode}
+          initialDurationMs={totalMs}
+          hasQueueNavigation={queue.length > 1}
+          onStepTrack={stepQueue}
+          onOpenQueue={() => {
+            setQueueSheetTab('list');
+            setQueueSheetOpen(true);
+          }}
+          onTogglePlayPause={togglePlayback}
+          onSkip={seekBy}
+          onSeekCommit={seekTo}
+          onSelectRate={handleSelectSpeed}
+          onCycleResizeMode={stepResizeMode}
+          onToggleMute={() => setMuted((prev) => !prev)}
+          onChangeVolume={(nextVol) => {
+            setVolume(nextVol);
+            if (nextVol > 0 && muted) setMuted(false);
+          }}
+          onToggleFullscreen={toggleFullscreen}
+          onGuestBlocked={(msg) => showToast(msg, 'default')}
+          onResetHideTimer={resetHideTimer}
+          onBackgroundTap={() => {
+            clearTimeout(hideControlsTimer.current);
+            setControlsVisible(false);
+          }}
+        />
+      );
+    }
+    return (
+      <>
+        <Pressable
+          style={StyleSheet.absoluteFill}
+          onPress={() => {
+            setControlsVisible(true);
+            resetHideTimer();
+          }}
+          accessibilityRole="button"
+          accessibilityLabel="Show video controls"
+        />
+        <Pressable
+          onPress={() => toggleFullscreen()}
+          style={({ pressed }) => [styles.floatingFullscreenBtn, pressed && styles.pressedControl]}
+          accessibilityRole="button"
+          accessibilityLabel={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+          hitSlop={10}
+        >
+          <Icon name={isFullscreen ? 'minimize' : 'maximize'} size={16} color={colors.offWhite} />
+        </Pressable>
+      </>
+    );
+  };
+
   if (session) {
     return (
-      <Screen scroll keyboardAvoiding contentContainerStyle={styles.content}>
-        <View style={styles.topBar}>
-          <View>
-            <AppText variant="micro" color={colors.orange} style={styles.eyebrow}>
-              {isHost ? 'NEARBY · HOSTING' : 'NEARBY · JOINED'}
-            </AppText>
-            <AppText variant="title" numberOfLines={1}>
-              {session.name}
-            </AppText>
+      <Screen
+        edges={isFullscreen ? [] : ['top', 'bottom']}
+        fullBleed={isFullscreen}
+        keyboardAvoiding
+      >
+        {!isFullscreen ? (
+          <View style={styles.sessionTopBarWrap}>
+            <View style={styles.topBar}>
+              <View style={{ flex: 1 }}>
+                <AppText variant="micro" color={colors.orange} style={styles.eyebrow}>
+                  {isHost ? 'NEARBY · HOSTING' : 'NEARBY · JOINED'}
+                </AppText>
+                <AppText variant="title" numberOfLines={1}>
+                  {session.name}
+                </AppText>
+              </View>
+              <Pressable
+                onPress={() => setQrSheetOpen(true)}
+                style={({ pressed }) => [styles.iconButton, pressed && styles.pressedControl]}
+                accessibilityRole="button"
+                accessibilityLabel="Show nearby room QR"
+                hitSlop={6}
+              >
+                <Icon name="qr" size={18} color={colors.yellow} />
+              </Pressable>
+              <Pressable
+                onPress={confirmLeave}
+                style={({ pressed }) => [styles.iconButton, pressed && styles.pressedControl]}
+                accessibilityRole="button"
+                accessibilityLabel={isHost ? 'End nearby session' : 'Leave nearby room'}
+                hitSlop={6}
+              >
+                <Icon name="logout" size={19} color={colors.orange} />
+              </Pressable>
+            </View>
           </View>
-          <Pressable
-            onPress={confirmLeave}
-            style={styles.iconButton}
-            accessibilityRole="button"
-            accessibilityLabel={isHost ? 'End nearby session' : 'Leave nearby room'}
-          >
-            <Icon name="logout" size={19} color={colors.orange} />
-          </Pressable>
-        </View>
+        ) : null}
 
+        {/* Persistent video stage: never remounts when toggling inline <-> fullscreen */}
+        {videoSource && mediaType === 'video' ? (
+          <View style={isFullscreen ? styles.videoSlotFullscreen : styles.videoSlotInline}>
+            <Video
+              key={activeMediaId || 'nearby-video'}
+              ref={playerRef}
+              source={videoSource}
+              style={styles.video}
+              resizeMode={resizeMode}
+              paused={playerPaused}
+              rate={playbackRate}
+              volume={muted ? 0 : volume}
+              muted={muted}
+              onBuffer={onBuffer}
+              onError={onMediaError}
+              onLoadStart={() => {
+                playerLoadedRef.current = false;
+                setPlayerLoaded(false);
+                setIsBuffering(false);
+                setPlayerState('Loading');
+              }}
+              progressUpdateInterval={400}
+              onProgress={onProgress}
+              onLoad={handleMediaLoad}
+              onEnd={() => {
+                if (role === 'host') {
+                  if (queue.length > 1 && (session.activeMediaIndex || 0) + 1 < queue.length) {
+                    stepQueue(1);
+                  } else {
+                    sendPlayback('ended', durationRef.current);
+                  }
+                }
+              }}
+              playInBackground={false}
+              ignoreSilentSwitch="ignore"
+              disableFocus={Platform.OS === 'android'}
+            />
+            {renderVideoControls()}
+          </View>
+        ) : null}
+
+        <ScrollView
+          style={isFullscreen ? styles.collapsedScroll : styles.bodyScroll}
+          contentContainerStyle={styles.content}
+          showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+        >
         <Card style={styles.sessionCard}>
           <View style={styles.sessionTop}>
             <View style={styles.livePill}>
@@ -1004,16 +1432,42 @@ export default function NearbyScreen({ navigation, route }) {
               <AppText variant="micro" color={colors.orange}>
                 {session.media?.title ? `LOCAL MEDIA${queue.length > 1 ? ` · ${(session.activeMediaIndex || 0) + 1}/${queue.length}` : ''}` : 'NO MEDIA SELECTED'}
               </AppText>
-              <AppText variant="label" weight="800" numberOfLines={1}>
+              <AppText variant="label" weight="800" numberOfLines={2}>
                 {session.media?.title || 'Waiting for media'}
               </AppText>
             </View>
+            {!playerLoaded || isBuffering ? (
+              <ActivityIndicator size="small" color={colors.orange} />
+            ) : null}
+            <Badge
+              label={playerState.toUpperCase()}
+              tone={playback?.status === 'playing' ? 'orange' : 'neutral'}
+            />
+          </View>
+
+          <View style={styles.queueQuickRow}>
+            {isHost ? (
+              <Pressable
+                onPress={() => {
+                  setQueueSheetTab('add');
+                  setQueueSheetOpen(true);
+                }}
+                style={({ pressed }) => [styles.quickAddChip, pressed && styles.pressedControl]}
+                accessibilityRole="button"
+                accessibilityLabel="Add songs to nearby queue"
+              >
+                <Icon name="plus" size={13} color={colors.black} />
+                <AppText variant="micro" color={colors.black}>
+                  ADD SONGS
+                </AppText>
+              </Pressable>
+            ) : null}
             <Pressable
               onPress={() => {
                 setQueueSheetTab('list');
                 setQueueSheetOpen(true);
               }}
-              style={styles.queueChip}
+              style={({ pressed }) => [styles.queueChip, pressed && styles.pressedControl]}
               accessibilityRole="button"
               accessibilityLabel="Open nearby queue"
             >
@@ -1022,49 +1476,9 @@ export default function NearbyScreen({ navigation, route }) {
                 QUEUE {queue.length}
               </AppText>
             </Pressable>
-            <Badge
-              label={playerState.toUpperCase()}
-              tone={playback?.status === 'playing' ? 'orange' : 'neutral'}
-            />
           </View>
 
-          {videoSource && mediaType === 'video' ? (
-            <View style={styles.videoWrap}>
-              <Video
-                key={activeMediaId || 'nearby-video'}
-                ref={playerRef}
-                source={videoSource}
-                style={styles.video}
-                resizeMode="contain"
-                paused={playerPaused}
-                rate={playbackRate}
-                onBuffer={onBuffer}
-                onError={onMediaError}
-                onLoadStart={() => { playerLoadedRef.current = false; setPlayerState('Loading'); }}
-                progressUpdateInterval={400}
-                onProgress={onProgress}
-                onLoad={handleMediaLoad}
-                onEnd={() => {
-                  if (role === 'host') {
-                    if (queue.length > 1 && (session.activeMediaIndex || 0) + 1 < queue.length) {
-                      stepQueue(1);
-                    } else {
-                      sendPlayback('ended', durationRef.current);
-                    }
-                  }
-                }}
-                playInBackground={false}
-                ignoreSilentSwitch="ignore"
-                disableFocus={Platform.OS === 'android'}
-              />
-              <View style={styles.syncTag}>
-                <Dot size={6} color={isHost ? colors.orange : colors.yellow} />
-                <AppText variant="micro" color={colors.offWhite}>
-                  {isHost ? 'YOU CONTROL PLAYBACK' : playerState.toUpperCase()}
-                </AppText>
-              </View>
-            </View>
-          ) : (
+          {!(videoSource && mediaType === 'video') ? (
             <View style={styles.audioWrap}>
               {videoSource ? (
                 <Video
@@ -1074,9 +1488,16 @@ export default function NearbyScreen({ navigation, route }) {
                   style={styles.hiddenVideo}
                   paused={playerPaused}
                   rate={playbackRate}
+                  volume={muted ? 0 : volume}
+                  muted={muted}
                   onBuffer={onBuffer}
                   onError={onMediaError}
-                  onLoadStart={() => { playerLoadedRef.current = false; setPlayerState('Loading'); }}
+                  onLoadStart={() => {
+                    playerLoadedRef.current = false;
+                    setPlayerLoaded(false);
+                    setIsBuffering(false);
+                    setPlayerState('Loading');
+                  }}
                   progressUpdateInterval={500}
                   onProgress={onProgress}
                   onLoad={handleMediaLoad}
@@ -1098,7 +1519,7 @@ export default function NearbyScreen({ navigation, route }) {
                 {isHost ? 'AUDIO PLAYING FROM THIS DEVICE' : 'AUDIO STREAMING FROM THE HOST'}
               </AppText>
             </View>
-          )}
+          ) : null}
 
           <PlaybackScrubber
             ref={scrubberRef}
@@ -1109,21 +1530,27 @@ export default function NearbyScreen({ navigation, route }) {
           />
 
           <View style={styles.controls}>
-            {queue.length > 1 ? (
-              <Pressable
-                onPress={() => stepQueue(-1)}
-                disabled={!isHost}
-                style={[styles.roundControl, !isHost && styles.controlDisabled]}
-                accessibilityRole="button"
-                accessibilityLabel="Previous track"
-              >
-                <Icon name="arrowLeft" size={16} />
-              </Pressable>
-            ) : null}
+            <Pressable
+              onPress={() => stepQueue(-1)}
+              disabled={!isHost || queue.length < 2}
+              style={({ pressed }) => [
+                styles.roundControl,
+                (!isHost || queue.length < 2) && styles.controlDisabled,
+                pressed && styles.pressedControl,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Previous track"
+            >
+              <Icon name="arrowLeft" size={16} />
+            </Pressable>
             <Pressable
               onPress={() => seekBy(-10000)}
               disabled={!isHost}
-              style={[styles.roundControl, !isHost && styles.controlDisabled]}
+              style={({ pressed }) => [
+                styles.roundControl,
+                !isHost && styles.controlDisabled,
+                pressed && styles.pressedControl,
+              ]}
               accessibilityRole="button"
               accessibilityLabel="Back 10 seconds"
             >
@@ -1132,7 +1559,11 @@ export default function NearbyScreen({ navigation, route }) {
             <Pressable
               onPress={togglePlayback}
               disabled={!isHost}
-              style={[styles.playButton, !isHost && styles.controlDisabled]}
+              style={({ pressed }) => [
+                styles.playButton,
+                !isHost && styles.controlDisabled,
+                pressed && styles.pressedControl,
+              ]}
               accessibilityRole="button"
               accessibilityLabel={playerPaused ? 'Play' : 'Pause'}
             >
@@ -1141,27 +1572,139 @@ export default function NearbyScreen({ navigation, route }) {
             <Pressable
               onPress={() => seekBy(10000)}
               disabled={!isHost}
-              style={[styles.roundControl, !isHost && styles.controlDisabled]}
+              style={({ pressed }) => [
+                styles.roundControl,
+                !isHost && styles.controlDisabled,
+                pressed && styles.pressedControl,
+              ]}
               accessibilityRole="button"
               accessibilityLabel="Forward 10 seconds"
             >
               <Icon name="skipForward" size={18} />
             </Pressable>
-            {queue.length > 1 ? (
-              <Pressable
-                onPress={() => stepQueue(1)}
-                disabled={!isHost}
-                style={[styles.roundControl, !isHost && styles.controlDisabled]}
-                accessibilityRole="button"
-                accessibilityLabel="Next track"
+            <Pressable
+              onPress={() => stepQueue(1)}
+              disabled={!isHost || queue.length < 2}
+              style={({ pressed }) => [
+                styles.roundControl,
+                (!isHost || queue.length < 2) && styles.controlDisabled,
+                pressed && styles.pressedControl,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel="Next track"
+            >
+              <Icon name="arrowRight" size={16} />
+            </Pressable>
+          </View>
+
+          <View style={styles.inlineUtilitiesRow}>
+            <Pressable
+              onPress={() => setInlinePopover((prev) => (prev === 'volume' ? null : 'volume'))}
+              style={({ pressed }) => [
+                styles.utilityBtn,
+                inlinePopover === 'volume' && styles.utilityBtnActive,
+                pressed && styles.pressedControl,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={muted || volume === 0 ? 'Unmute audio' : 'Adjust volume'}
+            >
+              <Icon
+                name={muted || volume === 0 ? 'volumeOff' : 'volume'}
+                size={14}
+                color={inlinePopover === 'volume' ? colors.black : colors.offWhite}
+              />
+              <AppText
+                variant="micro"
+                color={inlinePopover === 'volume' ? colors.black : colors.offWhite}
               >
-                <Icon name="arrowRight" size={16} />
+                {muted ? 'MUTED' : `${Math.round(volume * 100)}%`}
+              </AppText>
+            </Pressable>
+
+            <Pressable
+              onPress={() => setInlinePopover((prev) => (prev === 'speed' ? null : 'speed'))}
+              style={({ pressed }) => [
+                styles.utilityBtn,
+                inlinePopover === 'speed' && styles.utilityBtnActive,
+                pressed && styles.pressedControl,
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={`Playback speed ${playbackRate}x`}
+            >
+              <AppText
+                variant="micro"
+                color={inlinePopover === 'speed' ? colors.black : colors.offWhite}
+              >
+                {playbackRate}× SPEED
+              </AppText>
+            </Pressable>
+
+            {mediaType === 'video' ? (
+              <Pressable
+                onPress={() => toggleFullscreen()}
+                style={({ pressed }) => [styles.utilityBtn, pressed && styles.pressedControl]}
+                accessibilityRole="button"
+                accessibilityLabel="Toggle fullscreen video"
+              >
+                <Icon name="maximize" size={14} color={colors.offWhite} />
+                <AppText variant="micro" color={colors.offWhite}>
+                  FULLSCREEN
+                </AppText>
               </Pressable>
             ) : null}
           </View>
+
+          {inlinePopover === 'volume' ? (
+            <View style={styles.inlineVolumePopover}>
+              <Pressable onPress={() => setMuted((prev) => !prev)} hitSlop={8}>
+                <Icon
+                  name={muted || volume === 0 ? 'volumeOff' : 'volume'}
+                  size={16}
+                  color={colors.yellow}
+                />
+              </Pressable>
+              <Slider
+                value={muted ? 0 : volume}
+                minimumValue={0}
+                maximumValue={1}
+                step={0.05}
+                minimumTrackTintColor={colors.orange}
+                maximumTrackTintColor="rgba(241,243,245,0.22)"
+                thumbTintColor={colors.offWhite}
+                onValueChange={(nextVol) => {
+                  setVolume(nextVol);
+                  if (nextVol > 0 && muted) setMuted(false);
+                }}
+                style={styles.volumeSlider}
+              />
+            </View>
+          ) : null}
+
+          {inlinePopover === 'speed' ? (
+            <View style={styles.inlinePopover}>
+              {SPEED_OPTIONS.map((option) => (
+                <Pressable
+                  key={option}
+                  onPress={() => {
+                    handleSelectSpeed(option);
+                    setInlinePopover(null);
+                  }}
+                  style={[styles.popoverChip, playbackRate === option && styles.popoverChipActive]}
+                >
+                  <AppText
+                    variant="micro"
+                    color={playbackRate === option ? colors.black : colors.offWhite}
+                  >
+                    {option}×
+                  </AppText>
+                </Pressable>
+              ))}
+            </View>
+          ) : null}
+
           {!isHost ? (
             <AppText variant="caption" color={colors.textFaint} style={styles.guestHint}>
-              Only the host can pause or seek. Playback corrects itself if your device drifts.
+              Only the host can pause, seek, or switch songs. Volume and screen size are local to your device.
             </AppText>
           ) : null}
         </Card>
@@ -1208,7 +1751,15 @@ export default function NearbyScreen({ navigation, route }) {
           ) : null}
           <View style={styles.shareRow}>
             <Button
-              title="Share invite"
+              title="QR Code"
+              icon="qr"
+              variant="outline"
+              size="sm"
+              onPress={() => setQrSheetOpen(true)}
+              style={{ flex: 1 }}
+            />
+            <Button
+              title="Share"
               icon="share"
               variant="secondary"
               size="sm"
@@ -1340,50 +1891,113 @@ export default function NearbyScreen({ navigation, route }) {
           ) : null}
 
           {queueSheetTab === 'list' || !isHost ? (
-            <ScrollView style={{ maxHeight: 340 }} showsVerticalScrollIndicator={false}>
-              {queue.map((item, idx) => {
-                const isCurrent = item.id && String(item.id) === String(activeMediaId);
-                return (
+            <>
+              {isHost && queue.length > 1 ? (
+                <View style={styles.queueHeaderActions}>
+                  <AppText variant="caption" color={colors.textMuted}>
+                    Tap any song to play it immediately
+                  </AppText>
                   <Pressable
-                    key={item.id || `${idx}`}
-                    onPress={() => isHost && item.id && handleSelectTrack(item.id)}
-                    style={[styles.queueRow, isCurrent && styles.queueRowActive]}
+                    onPress={handleClearRemainingQueue}
+                    style={styles.clearQueueBtn}
+                    hitSlop={8}
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear upcoming queue"
                   >
-                    <Icon
-                      name={item.type === 'audio' ? 'music' : 'video'}
-                      size={16}
-                      color={isCurrent ? colors.orange : colors.textMuted}
-                    />
-                    <View style={{ flex: 1 }}>
-                      <AppText variant="label" numberOfLines={1}>
-                        {item.title}
-                      </AppText>
-                      <AppText variant="micro" color={colors.textMuted}>
-                        {String(item.type || 'video').toUpperCase()}
-                        {item.sizeBytes ? ` · ${formatBytes(item.sizeBytes)}` : ''}
-                      </AppText>
-                    </View>
-                    {isCurrent ? <Badge label="ACTIVE" tone="orange" /> : null}
-                    {isHost && queue.length > 1 && item.id ? (
-                      <Pressable onPress={() => handleRemoveTrack(item.id)} hitSlop={10}>
-                        <Icon name="trash" size={16} color={colors.textFaint} />
-                      </Pressable>
-                    ) : null}
+                    <AppText variant="micro" color={colors.orange}>
+                      CLEAR UPCOMING
+                    </AppText>
                   </Pressable>
-                );
-              })}
-            </ScrollView>
+                </View>
+              ) : null}
+              <ScrollView style={{ maxHeight: 320 }} showsVerticalScrollIndicator={false}>
+                {queue.map((item, idx) => {
+                  const isCurrent = item.id && String(item.id) === String(activeMediaId);
+                  return (
+                    <Pressable
+                      key={item.id || `${idx}`}
+                      onPress={() => isHost && item.id && handleSelectTrack(item.id)}
+                      style={[styles.queueRow, isCurrent && styles.queueRowActive]}
+                    >
+                      <Icon
+                        name={item.type === 'audio' ? 'music' : 'video'}
+                        size={16}
+                        color={isCurrent ? colors.orange : colors.textMuted}
+                      />
+                      <View style={{ flex: 1 }}>
+                        <AppText variant="label" numberOfLines={1}>
+                          {item.title}
+                        </AppText>
+                        <AppText variant="micro" color={colors.textMuted}>
+                          {String(item.type || 'video').toUpperCase()}
+                          {item.sizeBytes ? ` · ${formatBytes(item.sizeBytes)}` : ''}
+                        </AppText>
+                      </View>
+                      {isCurrent ? <Badge label="ACTIVE" tone="orange" /> : null}
+                      {isHost && queue.length > 1 && item.id ? (
+                        <Pressable onPress={() => handleRemoveTrack(item.id)} hitSlop={10}>
+                          <Icon name="trash" size={16} color={colors.textFaint} />
+                        </Pressable>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </ScrollView>
+              {isHost ? (
+                <Button
+                  title="Add more songs"
+                  icon="plus"
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => setQueueSheetTab('add')}
+                  style={{ marginTop: spacing.sm }}
+                />
+              ) : null}
+            </>
           ) : (
-            <View style={{ minHeight: 320 }}>
+            <View style={{ minHeight: 340, gap: spacing.sm }}>
+              <Button
+                title="Multi-Select from Files App"
+                icon="plus"
+                variant="secondary"
+                size="sm"
+                loading={addingQueueMedia}
+                onPress={handleAddFilesSystemPickerActive}
+              />
               <LocalMediaBrowser
                 busy={addingQueueMedia}
                 confirmLabel={addingQueueMedia ? 'Adding' : 'Add to queue'}
-                hint="Select additional audio or video files to append to this offline/nearby queue."
+                hint="Select additional audio or video files to append to this offline/nearby queue without stopping playback."
                 onConfirmSelection={handleAddActiveQueueMedia}
               />
             </View>
           )}
         </Sheet>
+
+        <Sheet
+          visible={qrSheetOpen}
+          onClose={() => setQrSheetOpen(false)}
+          title="Offline room QR code"
+        >
+          {qrSheetOpen ? (
+            <QRShareCard
+              roomCode={session.code}
+              qrValue={createNearbyRoomQr({
+                code: session.code,
+                baseUrl: connection?.baseUrl || 'http://127.0.0.1:8787',
+                name: session.name,
+              })}
+              eyebrow="OFFLINE NEARBY QR"
+              subtitle={`${session.name} · Code ${session.code}`}
+              hintText={`Guests on the same Wi-Fi or hotspot scan this code in VibeSync to connect to ${connection?.baseUrl || 'this host'}. Valid 12h; no tokens embedded.`}
+              onSharePress={() => {
+                setQrSheetOpen(false);
+                shareSession();
+              }}
+            />
+          ) : null}
+        </Sheet>
+        </ScrollView>
     </Screen>
   );
 }
@@ -1621,6 +2235,7 @@ export default function NearbyScreen({ navigation, route }) {
                 disabled={unsupported}
                 style={[styles.scanButton, unsupported && { opacity: 0.4 }]}
                 accessibilityRole="button"
+                accessibilityLabel={scanning ? 'Stop scanning' : 'Scan nearby rooms'}
               >
                 {scanning ? (
                   <ActivityIndicator color={colors.black} size="small" />
@@ -1629,6 +2244,16 @@ export default function NearbyScreen({ navigation, route }) {
                 )}
               </Pressable>
             </View>
+
+            <Button
+              title="Scan Nearby QR Code"
+              icon="qr"
+              variant="outline"
+              size="sm"
+              loading={scanningQr}
+              onPress={handleScanNearbyQr}
+              accessibilityLabel="Scan nearby room QR code"
+            />
 
             {scanError ? (
               <View style={styles.errorBox}>
@@ -1643,12 +2268,9 @@ export default function NearbyScreen({ navigation, route }) {
               <View style={styles.peerList}>
                 {peers.map((peer) => (
                   <Pressable
-                    key={peer.id}
-                    onPress={() => {
-                      setJoinTarget(peer);
-                      setJoinName(user?.name || '');
-                      setManualError('');
-                    }}
+                    key={peer.peerKey || peer.id}
+                    onPress={() => handleSelectDiscoveredPeer(peer)}
+                    disabled={probingPeer || joining}
                     style={({ pressed }) => [styles.peer, pressed && { opacity: 0.82 }]}
                     accessibilityRole="button"
                     accessibilityLabel={`Join nearby room ${peer.code || 'without code'}`}
@@ -1788,17 +2410,60 @@ export default function NearbyScreen({ navigation, route }) {
         </View>
       </Card>
 
-      <ConnectingSheet
-        target={joinTarget}
-        name={joinName}
-        onNameChange={setJoinName}
-        joining={joining}
-        error={manualError}
+      <Sheet
+        visible={Boolean(joinTarget)}
         onClose={() => {
-          if (!joining) setJoinTarget(null);
+          if (!joining && !probingPeer) setJoinTarget(null);
         }}
-        onJoin={() => submitJoin(joinTarget)}
-      />
+        title={joinTarget?.name || 'Join nearby room'}
+      >
+        {joinTarget ? (
+          <View style={styles.connectingCard}>
+            <AppText variant="caption" color={colors.textMuted}>
+              {joinTarget.code ? `Room ${joinTarget.code} · ` : ''}
+              {joinTarget.baseUrl}
+              {joinTarget.memberCount != null ? ` · ${joinTarget.memberCount} listener(s)` : ''}
+            </AppText>
+            <Input
+              label="YOUR NAME IN THE ROOM"
+              value={joinName}
+              onChangeText={setJoinName}
+              placeholder="Guest Listener"
+              maxLength={60}
+              autoCapitalize="words"
+              leftIcon="user"
+            />
+            {probingPeer || joining ? (
+              <View style={styles.connectingStatusRow}>
+                <ActivityIndicator size="small" color={colors.orange} />
+                <AppText variant="caption" color={colors.offWhite}>
+                  {probingPeer
+                    ? 'Verifying nearby room on local Wi-Fi…'
+                    : 'Joining session and syncing playback…'}
+                </AppText>
+              </View>
+            ) : null}
+            {manualError ? (
+              <View style={styles.errorBox}>
+                <Icon name="close" size={15} color={colors.orange} />
+                <AppText variant="caption" color={colors.orange} style={{ flex: 1 }}>
+                  {manualError}
+                </AppText>
+              </View>
+            ) : null}
+            <Button
+              title={manualError ? 'Retry connection' : 'Join room'}
+              icon="arrowRight"
+              onPress={() => handleSelectDiscoveredPeer(joinTarget)}
+              loading={joining || probingPeer}
+              style={{ marginTop: spacing.xs }}
+            />
+            <AppText variant="caption" color={colors.textFaint} style={{ textAlign: 'center' }}>
+              Connects directly to the host device over local Wi-Fi or hotspot.
+            </AppText>
+          </View>
+        ) : null}
+      </Sheet>
 
       <Sheet
         visible={setupBrowserOpen}
@@ -1814,50 +2479,6 @@ export default function NearbyScreen({ navigation, route }) {
         </View>
       </Sheet>
     </Screen>
-  );
-}
-
-function ConnectingSheet({ target, name, onNameChange, joining, error, onClose, onJoin }) {
-  if (!target) return null;
-  return (
-    <View style={styles.sheetStandIn}>
-      <Card style={styles.connectingCard}>
-        <View style={styles.sectionHeader}>
-          <View style={{ flex: 1 }}>
-            <AppText variant="section">Join nearby room</AppText>
-            <AppText variant="caption" color={colors.textMuted}>
-              {target.baseUrl}
-            </AppText>
-          </View>
-          <Pressable onPress={onClose} disabled={joining} hitSlop={10}>
-            <Icon name="close" size={19} color={colors.textMuted} />
-          </Pressable>
-        </View>
-        <Input
-          label="YOUR NAME IN THE ROOM"
-          value={name}
-          onChangeText={onNameChange}
-          maxLength={60}
-          autoCapitalize="words"
-          leftIcon="user"
-        />
-        {error ? (
-          <AppText variant="caption" color={colors.orange} style={{ marginTop: spacing.xs }}>
-            {error}
-          </AppText>
-        ) : null}
-        <Button
-          title="Join room"
-          icon="arrowRight"
-          onPress={onJoin}
-          loading={joining}
-          style={{ marginTop: spacing.md }}
-        />
-        <AppText variant="caption" color={colors.textFaint} style={{ textAlign: 'center', marginTop: spacing.sm }}>
-          You will join the host’s local session directly over Wi-Fi.
-        </AppText>
-      </Card>
-    </View>
   );
 }
 
@@ -2058,9 +2679,6 @@ const styles = StyleSheet.create({
   connectingCard: {
     gap: spacing.sm,
   },
-  sheetStandIn: {
-    marginTop: spacing.xs,
-  },
   sessionCard: {
     gap: spacing.sm,
   },
@@ -2115,14 +2733,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  videoWrap: {
-    height: 210,
-    borderRadius: radius.lg,
-    overflow: 'hidden',
-    backgroundColor: colors.black,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
   video: {
     ...StyleSheet.absoluteFillObject,
   },
@@ -2130,18 +2740,6 @@ const styles = StyleSheet.create({
     width: 1,
     height: 1,
     opacity: 0,
-  },
-  syncTag: {
-    position: 'absolute',
-    left: 10,
-    top: 10,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: radius.pill,
-    backgroundColor: 'rgba(0,0,0,0.68)',
   },
   audioWrap: {
     alignItems: 'center',
@@ -2360,5 +2958,140 @@ const styles = StyleSheet.create({
   },
   sendDisabled: {
     opacity: 0.4,
+  },
+  sessionTopBarWrap: {
+    paddingHorizontal: spacing.md,
+    paddingTop: spacing.xs,
+  },
+  videoSlotInline: {
+    marginHorizontal: spacing.md,
+    height: 220,
+    borderRadius: radius.lg,
+    overflow: 'hidden',
+    backgroundColor: colors.black,
+    borderWidth: 1,
+    borderColor: colors.border,
+    marginBottom: spacing.sm,
+  },
+  videoSlotFullscreen: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 40,
+    backgroundColor: colors.black,
+  },
+  collapsedScroll: {
+    flex: 0,
+    height: 0,
+    opacity: 0,
+  },
+  bodyScroll: {
+    flex: 1,
+  },
+  floatingFullscreenBtn: {
+    position: 'absolute',
+    bottom: 10,
+    right: 10,
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(0,0,0,0.68)',
+    borderWidth: 1,
+    borderColor: 'rgba(241,243,245,0.16)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pressedControl: {
+    opacity: 0.72,
+    transform: [{ scale: 0.95 }],
+  },
+  quickAddChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: radius.pill,
+    backgroundColor: colors.orange,
+  },
+  queueQuickRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  inlineUtilitiesRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: spacing.xs,
+  },
+  utilityBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.pill,
+    backgroundColor: colors.offWhiteSoft,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  utilityBtnActive: {
+    backgroundColor: colors.yellow,
+    borderColor: colors.yellow,
+  },
+  inlineVolumePopover: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    backgroundColor: colors.modalCard,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.md,
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  volumeSlider: {
+    flex: 1,
+    height: 30,
+  },
+  inlinePopover: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    backgroundColor: colors.modalCard,
+    borderWidth: 1,
+    borderColor: colors.borderStrong,
+    borderRadius: radius.md,
+    padding: 6,
+  },
+  popoverChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 10,
+    backgroundColor: 'rgba(241,243,245,0.08)',
+  },
+  popoverChipActive: {
+    backgroundColor: colors.orange,
+  },
+  queueHeaderActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: spacing.xs,
+    gap: spacing.sm,
+  },
+  clearQueueBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: radius.sm,
+    backgroundColor: colors.orangeSoft,
+  },
+  connectingStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: spacing.sm,
+    paddingVertical: spacing.xs,
   },
 });

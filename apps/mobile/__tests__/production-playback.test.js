@@ -28,8 +28,12 @@ jest.mock('../src/api/client', () => ({
 jest.mock('../src/api/session', () => ({
   getValidAccessToken: jest.fn().mockResolvedValue('token'),
 }));
+const mockAuthListeners = new Set();
 jest.mock('../src/services/authEvents', () => ({
-  subscribeAuthEvents: () => () => {},
+  subscribeAuthEvents: (listener) => {
+    mockAuthListeners.add(listener);
+    return () => mockAuthListeners.delete(listener);
+  },
 }));
 jest.mock('../src/components/AppText', () => {
   const React = require('react');
@@ -419,5 +423,73 @@ describe('Priority 1, 2, 3, 4 & 7: online video playback stability, controls, fu
     const elapsed = endTiming();
     expect(typeof elapsed).toBe('number');
     expect(getDiagnosticsSnapshot().length).toBeGreaterThanOrEqual(2);
+  });
+
+  test('Priority 1 regression: host ignores lagging heartbeat echoes (no buffer flush self-seek) and keeps loaded Video source stable on background token refresh', async () => {
+    const apiMedia = {
+      id: 'api-vid-1',
+      title: 'Uploaded Cloud Video',
+      source: 'upload',
+      streamUrl: '/api/media/api-vid-1/stream',
+      type: 'video',
+      durationMs: 240000,
+    };
+
+    const initialPlayback = {
+      mediaId: 'api-vid-1',
+      sequence: 10,
+      status: 'playing',
+      positionMs: 1000,
+      updatedAt: new Date(10000).toISOString(),
+      durationMs: 240000,
+      rate: 1,
+      lastAction: 'play',
+    };
+
+    await act(async () => {
+      tree = renderer.create(
+        <SyncedMediaPlayer
+          media={apiMedia}
+          playback={initialPlayback}
+          isHost
+          serverNow={() => serverTime}
+          reduceMotion
+        />,
+      );
+    });
+
+    await act(async () => tree.root.findByType('Video').props.onLoad({ duration: 240 }));
+    const loadedSourceBefore = tree.root.findByType('Video').props.source;
+    seek.mockClear();
+
+    // Advance host forward smoothly to 5.5s, then receive stale/lagged heartbeat echo reporting 1.2s
+    serverTime = 15500;
+    await act(async () => {
+      tree.root.findByType('Video').props.onProgress({ currentTime: 5.5 });
+      tree.update(
+        <SyncedMediaPlayer
+          media={apiMedia}
+          playback={{
+            ...initialPlayback,
+            sequence: 11,
+            positionMs: 1200,
+            updatedAt: new Date(13200).toISOString(),
+            lastAction: 'heartbeat',
+          }}
+          isHost
+          serverNow={() => serverTime}
+          reduceMotion
+        />,
+      );
+    });
+
+    // Host MUST NOT seek backwards onto its own echoed heartbeat
+    expect(seek).not.toHaveBeenCalled();
+
+    // Background token refresh MUST NOT replace Video.props.source headers while stream is loaded
+    await act(async () => {
+      mockAuthListeners.forEach((cb) => cb({ type: 'session:refreshed' }));
+    });
+    expect(tree.root.findByType('Video').props.source).toBe(loadedSourceBefore);
   });
 });
